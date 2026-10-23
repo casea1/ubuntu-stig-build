@@ -264,6 +264,9 @@ baseline_files() {
 baseline_listed() {   # $1 = user
   local f u="$1"
   BASELINE_SRC=""
+  # A legacy (22.04) VM's playbook never applies local_users, so nothing there
+  # is owned by the pull, whatever the checked-out group_vars says.
+  grep -qx 'deployment_profile=legacy' /etc/stig-build/profile 2>/dev/null && return 1
   while read -r f; do
     [ -f "$f" ] || continue
     if grep -qE "(^|[[:space:]{,])name:[[:space:]]*${u}([[:space:],}]|$)" "$f" 2>/dev/null; then

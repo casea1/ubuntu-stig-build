@@ -829,8 +829,25 @@ check_audit() {
 say "${B}it-repair${R} -- $(hostname) -- $(date '+%Y-%m-%d %H:%M:%S %Z')"
 [ "$MODE" = check ] && note "reporting only. Apply with: sudo it-repair fix"
 
-for c in home net codeserver rdp tiles units crash sshclient identity slow fips boot disk creds audit; do
-  want "$c" && "check_$c"
+CHECKS="home net codeserver rdp tiles units crash sshclient identity slow fips boot disk creds audit"
+# A legacy (22.04) VM was promised that accounts, PAM, boot and its own
+# hardening are left as they are, and it never had FIPS or the imaging
+# credentials. So there: fips and creds are not run, and `fix` repairs only
+# what this baseline itself put on the VM -- the rest is reported, never fixed.
+LEGACY=0; LEGACY_FIX=" codeserver rdp units "
+if grep -qx 'deployment_profile=legacy' /etc/stig-build/profile 2>/dev/null; then
+  LEGACY=1
+  CHECKS=$(printf '%s' "$CHECKS" | sed 's/ fips / /; s/ creds / /')
+  note "legacy VM: fips and creds skipped; fix repairs only:$LEGACY_FIX"
+fi
+
+for c in $CHECKS; do
+  want "$c" || continue
+  if [ "$LEGACY" = 1 ] && fixing && [ "${LEGACY_FIX/ $c /}" = "$LEGACY_FIX" ]; then
+    MODE=check; "check_$c"; MODE=fix
+  else
+    "check_$c"
+  fi
 done
 
 head2 "Summary"

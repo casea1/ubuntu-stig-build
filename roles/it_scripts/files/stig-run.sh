@@ -28,6 +28,7 @@ SCAN_BUILD="$OSCAP_DIR/build"
 SCAN_SCHED="$OSCAP_DIR/scheduled"
 SCAN_MANUAL="$OSCAP_DIR/manual"
 CONTENT_DIR="$STIG_DIR/content"
+REL="$(. /etc/os-release 2>/dev/null; echo "${VERSION_ID:-24.04}")"
 CHECKLIST_DIR="$STIG_DIR/checklists"
 EVIDENCE_DIR="$STIG_DIR/evidence"
 TAILORING="/etc/usg/managed-tailoring.xml"
@@ -68,14 +69,15 @@ status() {
   local rc=0 f
   command -v oscap >/dev/null 2>&1 && ok "oscap installed" || { no "oscap not installed (apt install openscap-scanner)"; rc=1; }
 
-  f=$(newest "/usr/share/xml/scap/ssg/content/ssg-ubuntu24*-ds*.xml")
+  # The box's own release, as it-oscap picks it (22.04 on the legacy VMs).
+  f=$(newest "/usr/share/xml/scap/ssg/content/ssg-ubuntu${REL//./}*-ds*.xml")
   [ -n "$f" ] && ok "SSG content: $(basename "$f")" || { no "no SSG datastream -- the scap_scan role stages it (needs internet once)"; rc=1; }
 
   f=$(manual_xccdf)
   if [ -n "$f" ]; then ok "manual STIG: $(basename "$f")"
   else
     no "no manual STIG XCCDF in $CONTENT_DIR"
-    echo "         Download 'Canonical Ubuntu 24.04 LTS STIG' from"
+    echo "         Download 'Canonical Ubuntu $REL LTS STIG' from"
     echo "         https://public.cyber.mil/stigs/downloads/ , unzip, and copy the"
     echo "         *Manual-xccdf.xml into $CONTENT_DIR/ . Unclassified -- USB is fine."
     rc=1

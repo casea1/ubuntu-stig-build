@@ -286,7 +286,7 @@ cmd_status() {
     ok "offline_repo_enabled: true in $SITE_YML -- survives the next pull"
   elif switched; then
     warn "apt is switched but $SITE_YML does not set offline_repo_enabled: true."
-    warn "The next ansible-pull will revert it. Run: it-repo enable"
+    is_legacy || warn "The next ansible-pull will revert it. Run: it-repo enable"
   else
     say "  not set (default false)"
   fi
@@ -491,8 +491,18 @@ persist_setting() {  # true|false
   fi
 }
 
+is_legacy() { grep -qx 'deployment_profile=legacy' /etc/stig-build/profile 2>/dev/null; }
+
 cmd_enable() {
   tree_ok "$REPO_DIR" || die "no repo loaded at $REPO_DIR. Run: it-repo load <path>"
+  # A legacy VM normally gets packages from the ADM-Toolkit's HTTP mirror, and
+  # enable parks EVERY source -- that one included -- so the VM would stop
+  # seeing the mirror's updates until someone ran disable.
+  if is_legacy && ! switched; then
+    warn "This is a legacy VM. enable parks ALL its apt sources -- the ADM-Toolkit"
+    warn "mirror too, if it uses one -- and points apt at $REPO_DIR only."
+    confirm "Switch this VM to the carried repo?" || die "nothing changed"
+  fi
 
   if switched; then
     ok "apt is already on the local repo"

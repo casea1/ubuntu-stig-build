@@ -22,6 +22,10 @@
     - { path: "{{ scap_report_dir }}",   mode: "2750" }
     - { path: "{{ scap_scheduled_dir }}", mode: "2750" }
     - { path: "{{ scap_manual_dir }}",   mode: "2750" }
+    # it-ckl / it-stig: the DISA manual XCCDF goes in content/, checklists out.
+    - { path: "{{ scap_stig_dir }}",            mode: "2750" }
+    - { path: "{{ scap_stig_dir }}/content",    mode: "2750" }
+    - { path: "{{ scap_stig_dir }}/checklists", mode: "2750" }
   tags: [scripts]
 
 - name: "LEGACY | Scripts"
@@ -35,6 +39,9 @@
 
 - name: "LEGACY | code-server (opt-in per VM)"
   ansible.builtin.import_tasks: code_server.yml
+
+- name: "LEGACY | RDP + XFCE (opt-in per VM)"
+  ansible.builtin.import_tasks: desktop.yml
 
 # LAST: if the audit load fails it rolls itself back and this task fails, which
 # is the loudest place for it -- after everything else has been applied.

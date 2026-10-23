@@ -1,0 +1,212 @@
+---
+# RDP (xrdp) with XFCE on a legacy VM -- OPT-IN per VM (legacy_rdp_enabled),
+# normally set by `sudo it-xrdp enable xfce`, which checks the VM's apt sources
+# first. Nothing at all on a VM that never had it from this baseline: a VM
+# whose own xrdp predates this is left exactly as it is, on and off.
+#
+# What it deliberately does NOT do, unlike the 24.04 remote_desktop role:
+#   - edit xrdp.ini or sesman.ini. Any sesman.ini change wants a sesman restart,
+#     and restarting xrdp-sesman orphans every live session (CLAUDE.md). The
+#     package defaults work.
+#   - touch PAM (no keyring hook, no group restriction) -- this profile's promise.
+#   - install GNOME. `gnome` is offered only where the VM already has it.
+
+- name: "LEGACY | RDP -- set up by this baseline before?"
+  ansible.builtin.stat:
+    path: /etc/stig-build/legacy-rdp
+  register: _legacy_rdp_ours
+
+- name: "LEGACY | RDP -- is ufw active?"
+  ansible.builtin.command: ufw status
+  register: _legacy_rdp_ufw
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: (legacy_rdp_enabled | bool) or _legacy_rdp_ours.stat.exists
+
+- name: "LEGACY | RDP (on)"
+  when: legacy_rdp_enabled | bool
+  block:
+    - name: "LEGACY | RDP -- refresh apt's view of the mirror"
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+      failed_when: false
+
+    # The package lists live in it-xrdp alone, so what is checked is what is
+    # installed. A list with anything the mirror cannot supply stops here,
+    # before a half-installed xrdp exists.
+    - name: "LEGACY | RDP -- what the VM needs (it-xrdp check)"
+      ansible.builtin.command: /opt/it/scripts/rdp-desktop.sh check {{ legacy_rdp_desktop }} --machine
+      register: _legacy_rdp_check
+      changed_when: false
+      check_mode: false
+
+    - name: "LEGACY | RDP -- stop if the mirror cannot supply it"
+      ansible.builtin.fail:
+        msg: >-
+          RDP with {{ legacy_rdp_desktop }} cannot be set up from this VM's apt
+          sources, so nothing was installed. Missing:
+          {{ _legacy_rdp_check.stdout_lines | select('search', ' MISSING ') | list | join('; ') }}.
+          Add them to the JAMMY tree of the mirror, or run `sudo it-xrdp check
+          {{ legacy_rdp_desktop }}` for the detail.
+      when: "'RESULT OK' not in _legacy_rdp_check.stdout"
+
+    - name: "LEGACY | RDP -- install xrdp{{ ' + XFCE' if legacy_rdp_desktop == 'xfce' else '' }}"
+      ansible.builtin.apt:
+        name: "{{ _legacy_rdp_check.stdout_lines | select('match', 'PKG ') | map('regex_replace', '^PKG (\\S+) .*$', '\\1') | list }}"
+        state: present
+        install_recommends: false
+
+    # xrdp presents the snakeoil certificate; its key is root:ssl-cert 0640.
+    - name: "LEGACY | RDP -- xrdp may read the TLS key (ssl-cert)"
+      ansible.builtin.user:
+        name: xrdp
+        groups: ssl-cert
+        append: true
+
+    # 22.04's polkit is 0.105: .pkla files, not the JS rules 24.04 uses.
+    # Without this a session opens on an authentication prompt (colord) and
+    # again for every repo refresh.
+    - name: "LEGACY | RDP -- no colord/PackageKit password prompt at login"
+      ansible.builtin.copy:
+        dest: /etc/polkit-1/localauthority/50-local.d/45-it-xrdp.pkla
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by ansible (legacy) -- removed when RDP is turned off.
+          [Allow colord and the repo refresh in RDP sessions]
+          Identity=unix-user:*
+          Action=org.freedesktop.color-manager.*;org.freedesktop.packagekit.system-sources-refresh
+          ResultAny=no
+          ResultInactive=no
+          ResultActive=yes
+
+    - name: "LEGACY | RDP -- XFCE defaults (compositor off, one panel, left edge)"
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/roles/remote_desktop/files/{{ item }}"
+        dest: "/etc/xdg/xfce4/xfconf/xfce-perchannel-xml/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop: [xfwm4.xml, xfce4-panel.xml]
+      when: legacy_rdp_desktop == 'xfce'
+
+    # AC-11: GNOME's screen lock does not run in an XFCE session.
+    - name: "LEGACY | RDP -- XFCE screen lock, locked for users"
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/roles/remote_desktop/templates/xfce4-screensaver.xml.j2"
+        dest: /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-screensaver.xml
+        owner: root
+        group: root
+        mode: "0644"
+      vars:
+        xfce_lock_minutes: "{{ [((gnome_idle_delay_seconds | default(600) | int) // 60), 1] | max }}"
+      when: legacy_rdp_desktop == 'xfce'
+
+    - name: "LEGACY | RDP -- is GNOME here?"
+      ansible.builtin.stat:
+        path: /usr/bin/gnome-session
+      register: _legacy_gnome
+
+    # startxfce4 ties gnome-session at x-session-manager priority 50; keep what
+    # anything else asking for "the session manager" gets unchanged.
+    - name: "LEGACY | RDP -- keep x-session-manager on GNOME"
+      community.general.alternatives:
+        name: x-session-manager
+        path: /usr/bin/gnome-session
+      failed_when: false
+      when: _legacy_gnome.stat.exists
+
+    # The 24.04 selector, unchanged: acts only on XRDP_SESSION, so a console
+    # login keeps whatever it had.
+    - name: "LEGACY | RDP -- desktop selector for RDP sessions"
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/roles/remote_desktop/files/52it-rdp-desktop"
+        dest: /etc/X11/Xsession.d/52it-rdp-desktop
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: "LEGACY | RDP -- this VM's default ({{ legacy_rdp_desktop }})"
+      ansible.builtin.copy:
+        dest: /etc/default/it-rdp-desktop
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Written by ansible (legacy). The RDP desktop for users who have not
+          # chosen one with it-desktop. Change it: sudo it-xrdp default xfce|gnome
+          desktop={{ legacy_rdp_desktop }}
+
+    - name: "LEGACY | RDP -- it-desktop (each user picks their own)"
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/roles/remote_desktop/files/it-desktop"
+        dest: /usr/local/bin/it-desktop
+        owner: root
+        group: root
+        mode: "0755"
+
+    # started, never restarted: see the header.
+    - name: "LEGACY | RDP -- xrdp running"
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop: [xrdp, xrdp-sesman]
+
+    - name: "LEGACY | RDP -- 3389 in ufw (only when ufw is active)"
+      community.general.ufw:
+        rule: limit
+        port: "3389"
+        proto: tcp
+        from_ip: "{{ legacy_rdp_allow_from | default('any', true) }}"
+        comment: "RDP (xrdp) rate-limited inbound"
+      when: "(_legacy_rdp_ufw.stdout | default('')) is search('Status: active')"
+
+    - name: "LEGACY | RDP -- record that this baseline set it up"
+      ansible.builtin.copy:
+        dest: /etc/stig-build/legacy-rdp
+        owner: root
+        group: root
+        mode: "0644"
+        content: "# Written by ansible (legacy). RDP was set up here; turning it off undoes it.\n"
+
+# Off, on a VM where this baseline turned it on. Every pull while it is off --
+# never only the pull that switched it -- so nothing is left half-removed.
+# The packages stay: removing a desktop is worse than leaving it unused.
+- name: "LEGACY | RDP (off)"
+  when:
+    - not (legacy_rdp_enabled | bool)
+    - _legacy_rdp_ours.stat.exists
+  block:
+    - name: "LEGACY | RDP -- stop xrdp (ends any open RDP session)"
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        enabled: false
+        state: stopped
+      loop: [xrdp, xrdp-sesman]
+      failed_when: false
+
+    - name: "LEGACY | RDP -- close 3389"
+      community.general.ufw:
+        rule: "{{ item.0 }}"
+        port: "3389"
+        proto: tcp
+        from_ip: "{{ item.1 }}"
+        delete: true
+      loop: "{{ ['limit', 'allow'] | product(['any', legacy_rdp_allow_from | default('any', true)] | unique) | list }}"
+      failed_when: false
+      when: "(_legacy_rdp_ufw.stdout | default('')) is search('Status: active')"
+
+    - name: "LEGACY | RDP -- remove what it placed"
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/X11/Xsession.d/52it-rdp-desktop
+        - /etc/default/it-rdp-desktop
+        - /usr/local/bin/it-desktop
+        - /etc/polkit-1/localauthority/50-local.d/45-it-xrdp.pkla
+        - /etc/stig-build/legacy-rdp

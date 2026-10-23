@@ -4,14 +4,14 @@
 # /usr/local/sbin) so `sudo it-pull` etc. behave the same.
 - name: "LEGACY | Shared it-* scripts"
   ansible.builtin.copy:
-    src: "{{ playbook_dir }}/roles/it_scripts/files/{{ item.file }}"
+    src: "{{ playbook_dir }}/{{ item.src | default('roles/it_scripts/files') }}/{{ item.file }}"
     dest: "/opt/it/scripts/{{ item.file }}"
     owner: root
     group: "{{ ia_it_group }}"
     mode: "0750"
   loop: "{{ legacy_scripts }}"
   loop_control:
-    label: "{{ item.link }}"
+    label: "{{ item.link or item.file }}"
   when: item.shared | default(true)
   tags: [scripts]
 
@@ -37,6 +37,7 @@
   loop: "{{ legacy_scripts }}"
   loop_control:
     label: "{{ item.link }}"
+  when: item.link | length > 0
   tags: [scripts]
 
 - name: "LEGACY | /etc/stig-build (root-only)"

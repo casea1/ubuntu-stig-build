@@ -177,9 +177,24 @@ def parse_stig(path):
     return meta, rules
 
 
+def _os_release():
+    """VERSION_ID ("24.04", or "22.04" on the legacy VMs)."""
+    try:
+        with open("/etc/os-release") as f:
+            for line in f:
+                if line.startswith("VERSION_ID="):
+                    return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return "24.04"
+
+
+# The box's OWN release, as it-oscap picks it: a 22.04 scan mapped through the
+# 24.04 content shares no ids and yields an empty checklist.
+OS_RELEASE = _os_release()
 SSG_CONTENT = [
-    "/usr/share/xml/scap/ssg/content/ssg-ubuntu24*-ds*.xml",
-    "/usr/local/share/scap/ssg-ubuntu24*-ds*.xml",
+    f"/usr/share/xml/scap/ssg/content/ssg-ubuntu{OS_RELEASE.replace('.', '')}*-ds*.xml",
+    f"/usr/local/share/scap/ssg-ubuntu{OS_RELEASE.replace('.', '')}*-ds*.xml",
 ]
 # Worst-to-best. When several SSG rules map to one STIG id, the worst wins:
 # a STIG rule is not satisfied because part of it passed.
@@ -585,7 +600,7 @@ def main():
         or newest(os.path.join(STIG_DIR, "*xccdf*.xml"))
     if not stig:
         sys.exit(f"no manual STIG XCCDF found in {CONTENT_DIR}.\n"
-                 f"Download the Ubuntu 24.04 STIG from https://public.cyber.mil/stigs/downloads/,\n"
+                 f"Download the Ubuntu {OS_RELEASE} STIG from https://public.cyber.mil/stigs/downloads/,\n"
                  f"unzip it, and put the *Manual-xccdf.xml into {CONTENT_DIR}/ (once per STIG release).")
     # Pick a results file that actually CONTAINS rule-results.
     #
@@ -702,7 +717,8 @@ def main():
             print("         No SSG->STIG id map was loaded. A scan run against SSG\n"
                   "         content uses SSG rule ids, which share no key with the\n"
                   "         manual STIG. Point --map at the SSG datastream:\n"
-                  "           it-ckl --map /usr/share/xml/scap/ssg/content/ssg-ubuntu2404-ds.xml",
+                  "           it-ckl --map /usr/share/xml/scap/ssg/content/"
+                  f"ssg-ubuntu{OS_RELEASE.replace('.', '')}-ds.xml",
                   file=sys.stderr)
         else:
             print("         An id map WAS loaded, so the results file is probably not\n"

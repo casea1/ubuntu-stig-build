@@ -60,6 +60,14 @@ ours() {   # $1 = display number -> 0 if xrdp could have allocated it
   [ "$1" -ge "$DISP_MIN" ] && [ "$1" -le "$DISP_MAX" ]
 }
 
+# Is display :N's socket live? An Xorg for it, OR anything listening on it: an
+# Xvnc (xrdp's other backend) or X2Go server sits in the same range on a 22.04
+# VM, and deleting its socket cuts that user off.
+x_in_use() {   # $1 = display number
+  pgrep -f "Xorg :$1 " >/dev/null 2>&1 && return 0
+  ss -xl 2>/dev/null | grep -qE "/tmp/\.X11-unix/X$1([[:space:]]|$)"
+}
+
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
   B=$'\033[1m'; DIM=$'\033[2m'; GRN=$'\033[32m'; YEL=$'\033[33m'; RED=$'\033[31m'; R=$'\033[0m'
 else B=""; DIM=""; GRN=""; YEL=""; RED=""; R=""; fi
@@ -236,7 +244,7 @@ cmd_status() {
     n="${s##*/X}"
     if ! ours "$n"; then
       say "  X$n  $(stat -c '%U' "$s" 2>/dev/null) -- outside xrdp's range, left alone"
-    elif pgrep -f "Xorg :$n " >/dev/null 2>&1; then
+    elif x_in_use "$n"; then
       say "  X$n  in use"
     else
       stale=$((stale + 1))
@@ -295,7 +303,7 @@ cmd_sweep() {
     [ -e "$s" ] || continue
     d="${s##*/X}"
     ours "$d" || continue
-    if ! pgrep -f "Xorg :$d " >/dev/null 2>&1; then
+    if ! x_in_use "$d"; then
       rm -f "$s" "/tmp/.X$d-lock" 2>/dev/null && { ok "removed leftover socket X$d"; n=$((n + 1)); }
     fi
   done

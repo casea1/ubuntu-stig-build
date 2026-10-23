@@ -3498,6 +3498,51 @@ VM on an older baseline does not have it yet, so load that one by hand once.
 The FIRST install is still the bootstrap above -- `it-pull` does not exist on
 the VM until it has run.
 
+**The other commands on a legacy VM.** Hand-run, admin-only (`sudo`), and the
+pull itself still changes no account, PAM, sudo or firewall setting:
+
+| Command | On a legacy VM |
+|---|---|
+| `it-passwd`, `it-users`, `it-adduser` | as on 24.04. Passwords are checked against the VM's own `pwquality` policy, which may be weaker than the fleet's. `it-users` never warns that "the pull will recreate" an account here: legacy does not manage accounts |
+| `it-stig`, `it-ckl` | scan + checklist against the **22.04** content. Needs DISA's *Canonical Ubuntu 22.04 LTS STIG* `*Manual-xccdf.xml` copied into `/opt/ia/stig/content/` once (public.cyber.mil, unclassified). No answers file ships for 22.04, so what SCAP cannot judge stays Not_Reviewed |
+| `it-inventory`, `it-net`, `it-serial` | as on 24.04. `it-serial` is admin-only here: the engineers' sudo grant comes from the 24.04 build |
+| `it-repo` | `enable` asks first: it parks **every** apt source, the ADM-Toolkit mirror included |
+| `it-repair` | `check` as on 24.04, minus `fips` and `creds`. `fix` repairs only `codeserver`, `rdp` and `units`; everything else is reported, never changed |
+| `it-rdp`, `it-xrdp` | RDP sessions, and turning RDP on -- below |
+
+**Not available on legacy:** `it-domain` (a join rewrites PAM and
+`nsswitch.conf`) and `it-set-classification` (legacy VMs have no
+classification banner to set).
+
+**RDP with XFCE on a legacy VM (opt-in, per VM).** Ask the VM what it needs
+first -- this changes nothing:
+
+```bash
+sudo it-xrdp check xfce --update    # every package: installed / to install / NOT AVAILABLE
+```
+
+It lists every package, the full set apt would add (dependencies included),
+and anything the VM's apt sources cannot supply -- **add those to the jammy
+tree of the mirror**, then check again. When it says everything can be
+installed:
+
+```bash
+sudo it-xrdp enable xfce            # checks again, sets site.yml, runs the pull
+sudo it-xrdp                        # status: services, port, sessions, default desktop
+```
+
+| | |
+|---|---|
+| **Desktop** | `xfce`, or `gnome` only where the VM already has GNOME -- a full GNOME desktop is ~1 GB and is never installed by this. `sudo it-xrdp default xfce\|gnome` changes the VM's default now; each user can pick their own with `it-desktop xfce\|gnome` |
+| **What it sets up** | xrdp + xorgxrdp, XFCE with a screen lock matching GNOME's idle time (locked for users, AC-11), the desktop selector, and a polkit `.pkla` so a session does not open on a colord password prompt (22.04's polkit is 0.105 -- no JS rules) |
+| **What it leaves alone** | `xrdp.ini`, `sesman.ini` and PAM -- the package defaults. A sesman restart would end every live session |
+| **Firewall** | only if the VM's ufw is active: 3389 rate-limited from `legacy_rdp_allow_from` (default any) |
+| **Off** | `sudo it-xrdp disable` -- the pull **stops xrdp, which ends every open RDP session**, and removes what it placed and the ufw rule. Packages stay |
+
+A VM whose xrdp was set up before this baseline is left alone, on and off.
+If the pull stops with "cannot be set up from this VM's apt sources", nothing
+was installed; it names the packages to add to the mirror.
+
 **code-server on a legacy VM (opt-in, per VM).** The 24.04 fleet's own tasks,
 run under 22.04's Ansible 2.10, so it behaves the same: a port is claimed at
 each person's first `my-ide` and kept (§ "code-server alongside Remote-SSH").

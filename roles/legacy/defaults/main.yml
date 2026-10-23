@@ -1,6 +1,11 @@
 ---
 # The it-* commands installed on a legacy box. `shared: false` = the file lives
-# in this role, not in it_scripts.
+# in this role; `src` = another role's files/ (default roles/it_scripts/files);
+# `link: ''` = a helper another script sources, no command of its own.
+#
+# NOT here, deliberately: it-domain (join/leave rewrite PAM and nsswitch, which
+# this profile promised to leave alone) and it-set-classification (it edits the
+# classification banner, which legacy VMs do not have).
 legacy_scripts:
   - { file: help.sh,        link: it-help }
   - { file: pull.sh,        link: it-pull }
@@ -11,6 +16,24 @@ legacy_scripts:
   - { file: oscap-scan.sh,  link: it-oscap }
   - { file: checklist.sh,   link: it-checklist }
   - { file: audit-sync.sh,  link: it-audit, shared: false }
+  # RDP and the XFCE desktop, opt-in per VM (legacy_rdp_enabled). Always
+  # installed, so `it-xrdp check` can say what a VM needs BEFORE it is enabled.
+  - { file: rdp-desktop.sh, link: it-xrdp, shared: false }
+  - { file: rdp.sh,         link: it-rdp, src: roles/remote_desktop/files }
+  # Accounts, by hand only -- the pull still never touches an account here.
+  - { file: pw-common.sh,      link: '' }
+  - { file: reset-password.sh, link: it-passwd }
+  - { file: users.sh,          link: it-users }
+  - { file: adduser.sh,        link: it-adduser }
+  # STIG evidence against the 22.04 content: it-stig = it-oscap + it-ckl.
+  - { file: stig-checklist.py, link: it-ckl }
+  - { file: stig-run.sh,       link: it-stig }
+  - { file: it-inventory.sh,   link: it-inventory, src: roles/inventory_report/files }
+  - { file: network.sh,        link: it-net }
+  - { file: offline-repo.sh,   link: it-repo }
+  - { file: serial.sh,         link: it-serial }
+  # On a legacy VM, `fix` repairs only codeserver/rdp/units; the rest reports.
+  - { file: repair.sh,         link: it-repair }
 
 # The 22.04 STIG content, carried in the repo because Ubuntu does not package
 # it for 22.04 and these boxes cannot download it.
@@ -18,3 +41,9 @@ legacy_ssg_datastream: ssg-ubuntu2204-ds.xml
 
 # GDM shows the banner only if the box has a GDM greeter; skipped otherwise.
 legacy_gdm_banner: true
+
+# RDP (xrdp) with XFCE -- or GNOME where the VM already has it -- OPT-IN per VM.
+# `sudo it-xrdp enable xfce` checks the VM's apt sources first and sets these.
+legacy_rdp_enabled: false
+legacy_rdp_desktop: xfce             # xfce | gnome: the default; users pick with it-desktop
+legacy_rdp_allow_from: any           # ufw source for 3389, when the VM's ufw is active

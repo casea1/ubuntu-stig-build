@@ -163,7 +163,7 @@ elif [ "$TEMP"   -eq 1 ]; then pw_plan='temporary, generated and shown once'
 else                          pw_plan='you will be asked, after you confirm'
 fi
 printf '  %-12s %s\n' "password"  "$pw_plan"
-[ "$LOCKED" -eq 0 ] && [ "$FORCE_EXPIRE" -eq 1 ] && \
+[ "$LOCKED" -eq 0 ] && [ "${FORCE_EXPIRE:-0}" -eq 1 ] && \
   printf '  %-12s %s\n' "" "must be changed at first login"
 
 if [ "$DRY" -eq 1 ]; then warn "dry run -- nothing was created"; exit 0; fi
@@ -298,6 +298,9 @@ printf '  %-12s %s\n' "uid"    "$(id -u "$USERNAME")"
 printf '  %-12s %s\n' "groups" "$(id -nG "$USERNAME" | tr ' ' ',')"
 printf '  %-12s %s\n' "home"   "$(getent passwd "$USERNAME" | cut -d: -f6)"
 chage -l "$USERNAME" 2>/dev/null | sed 's/^/  /'
+
+# A legacy (22.04) VM's playbook does not manage accounts at all.
+grep -qx 'deployment_profile=legacy' /etc/stig-build/profile 2>/dev/null && exit 0
 
 head2 "Make it part of the baseline"
 say "  This account was created BY HAND. The build does not know about it, so a"
