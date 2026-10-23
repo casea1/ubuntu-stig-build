@@ -155,6 +155,15 @@
     # sesman's own log, made by root, is back. Re-made before every start, as
     # root (the unit has PermissionsStartOnly), never truncated. $$ is systemd's
     # escape for a literal $ -- a bare $f would be expanded by systemd itself.
+    # copy does not create a missing parent directory; it fails the pull.
+    - name: "LEGACY | RDP -- xrdp.service.d"
+      ansible.builtin.file:
+        path: /etc/systemd/system/xrdp.service.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
     - name: "LEGACY | RDP -- xrdp's log exists before xrdp starts"
       ansible.builtin.copy:
         dest: /etc/systemd/system/xrdp.service.d/it-xrdp-log.conf
