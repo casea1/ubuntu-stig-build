@@ -167,6 +167,28 @@ sign_for() {  # db-file -> path of its matching .sign in the same directory, or 
   [ -f "$s" ] && printf '%s' "$s"
 }
 
+# Copy a database from one engine's directory to the other's only when it is
+# NEWER there, by the version in its header -- never by mtime or by a missing
+# file name. The sync is fired by ANY write to /var/lib/clamav, and on an
+# air-gapped box that directory holds whatever set freshclam last fetched, often
+# months old, as .cld or with an old .cvd.sign: "the scanner has no file of that
+# name" was enough to put it back over a set it-clamav install had just placed.
+should_copy() {  # src-db-file dest-dir -> 0 when dest-dir needs it
+  local b base sv dv="" s f
+  b=$(basename "$1"); base="${b%.*}"
+  sv=$(sig_field "$1" Version)
+  [ -n "$sv" ] || return 1                 # unreadable: never overwrite with it
+  for f in "$2/$base.cvd" "$2/$base.cld"; do
+    [ -f "$f" ] && { dv=$(sig_field "$f" Version); break; }
+  done
+  [ -n "${dv:-}" ] || return 0             # dest has none, or cannot be read
+  [ "$sv" -gt "$dv" ] 2>/dev/null && return 0
+  # Same version: only its .sign may be missing (a set installed before
+  # it-clamav carried them).
+  s=$(sign_for "$1") || return 1
+  [ "$sv" = "$dv" ] && [ ! -f "$2/$(basename "$s")" ]
+}
+
 ver_ge_15() {  # "major minor" -> 0 if >= 1.5
   local maj min; read -r maj min <<<"$1"
   [ -n "$maj" ] && [ -n "$min" ] || return 1
@@ -428,8 +450,7 @@ cmd_sync() {
     # .cvd.sign: replace the database's whole set, signature files included.
     local base; base=$(basename "$f"); base="${base%.*}"
     s=$(sign_for "$f")
-    if [ "$f" -nt "$DB_DIR/$(basename "$f")" ] || [ ! -f "$DB_DIR/$(basename "$f")" ] \
-       || { [ -n "$s" ] && [ ! -f "$DB_DIR/$(basename "$s")" ]; }; then
+    if should_copy "$f" "$DB_DIR"; then
       rm -f "$DB_DIR/$base.cvd" "$DB_DIR/$base.cld" "$DB_DIR/$base"-*.cvd.sign
       install -o clamav -g clamav -m 0644 "$f" "$DB_DIR/$(basename "$f")" \
         && { ok "$(basename "$f")  -> $(sig_field "$f" Version)"; n=$((n+1)); }
@@ -505,8 +526,7 @@ cmd_revert() {
     # The host engine being handed back to is, by definition here, a newer
     # clamav -- likely 1.5, which will not load a .cvd without its .sign.
     s=$(sign_for "$f")
-    if [ "$f" -nt "/var/lib/clamav/$b" ] || [ ! -f "/var/lib/clamav/$b" ] \
-       || { [ -n "$s" ] && [ ! -f "/var/lib/clamav/$(basename "$s")" ]; }; then
+    if should_copy "$f" /var/lib/clamav; then
       rm -f "/var/lib/clamav/$base.cvd" "/var/lib/clamav/$base.cld" \
             "/var/lib/clamav/$base"-*.cvd.sign
       install -o clamav -g clamav -m 0644 "$f" "/var/lib/clamav/$b" \
@@ -782,9 +802,14 @@ cmd_check() {
     hv=$(sig_field /var/lib/clamav/daily.cld Version 2>/dev/null)
     [ -n "$hv" ] || hv=$(sig_field /var/lib/clamav/daily.cvd Version 2>/dev/null)
     cv=$(installed_version daily)
-    if [ -n "$hv" ] && [ -n "$cv" ] && [ "$hv" != "$cv" ]; then
+    if [ -n "$hv" ] && [ -n "$cv" ] && [ "$hv" -gt "$cv" ] 2>/dev/null; then
       bad "  Host database is at daily $hv but the SCANNER is at $cv."
       bad "  Sync with: it-clamav sync"
+    elif [ -n "$hv" ] && [ -n "$cv" ] && [ "$hv" != "$cv" ]; then
+      # it-clamav install writes only the scanner's copy; offline, the host's
+      # stays at whatever freshclam last fetched. Harmless: sync never copies
+      # an older set over a newer one.
+      ok "  Scanner is at daily $cv, newer than the host's unused copy ($hv)"
     elif [ -n "$hv" ]; then
       ok "  Scanner matches the host database (daily $cv)"
     fi
