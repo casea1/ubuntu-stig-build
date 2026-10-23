@@ -203,14 +203,21 @@ cmd_status() {
           warn "  libero           NOT found under $d"
         fi
       fi
-      # A RHEL libstdc++ older than what Noble's libicuuc needs. Only those.
+      # A RHEL libstdc++ older than what Noble's libicuuc needs -- libero_bin's
+      # own copy only (stdcxx_ours); other tools in the tree keep theirs.
       while IFS= read -r f; do
         [ -n "$f" ] || continue
-        if stdcxx_too_old "$f"; then
+        if stdcxx_ours "$d" "$f" "$f" && stdcxx_too_old "$f"; then
           bad "  bundled libstdc++ too old -- libero_bin will die with GLIBCXX_3.4.30"
           printf '      %s\n' "$f"; say "      ${DIM}fix: sudo it-fpga fixup${R}"
         fi
-      done < <(find "$d" -name 'libstdc++.so.6' -type f 2>/dev/null | head -5)
+      done < <(find "$d" -name 'libstdc++.so.6' -type f 2>/dev/null)
+      while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        stdcxx_ours "$d" "${f%.disabled}" "$f" && continue
+        bad "  another tool's libstdc++ was renamed by an older fixup -- it cannot find it"
+        printf '      %s\n' "$f"; say "      ${DIM}fix: sudo it-fpga fixup  (puts it back)${R}"
+      done < <(find "$d" -name 'libstdc++.so.6.disabled' -type f 2>/dev/null)
     done < <(libero_dirs)
     [ "$found" = 1 ] || warn "Libero            NOT installed under $MCHP_ROOT"
     for v in $(conf_get LIBERO_VERSIONS ""); do
@@ -870,18 +877,32 @@ cmd_fixup() {
   # needs, so libero_bin dies with GLIBCXX_3.4.30 not found. Renaming the
   # bundled copy forces it onto the system library, which is newer. ONLY a copy
   # that is actually too old: a release built for 24.04 may bundle a good one.
-  local f found=0
+  local f o found=0
   while IFS= read -r d; do
     [ -n "$d" ] || continue
     found=1
     while IFS= read -r f; do
       [ -n "$f" ] || continue
-      if stdcxx_too_old "$f"; then
+      if ! stdcxx_ours "$d" "$f" "$f"; then
+        say "  ${DIM}kept $f -- another bundled tool's, not libero_bin's${R}"
+      elif stdcxx_too_old "$f"; then
         mv -f "$f" "$f.disabled" && { ok "disabled $f (no GLIBCXX_3.4.30)"; n=$((n + 1)); }
       else
         say "  ${DIM}kept $f -- it already provides GLIBCXX_3.4.30${R}"
       fi
     done < <(find "$d" -name 'libstdc++.so.6' -type f 2>/dev/null)
+    # Put back what an earlier fixup took from another tool. It renamed every
+    # old copy in the tree, not just libero_bin's.
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      o="${f%.disabled}"
+      stdcxx_ours "$d" "$o" "$f" && continue
+      if [ -e "$o" ]; then
+        warn "$f -- not restored, $(basename "$o") already exists beside it"
+      else
+        mv "$f" "$o" && { ok "restored $o (another tool's copy; an earlier fixup took it)"; n=$((n + 1)); }
+      fi
+    done < <(find "$d" -name 'libstdc++.so.6.disabled' -type f 2>/dev/null)
   done < <(libero_dirs)
   if [ "$found" = 0 ]; then
     warn "no Libero installed under $MCHP_ROOT -- nothing to fix"
@@ -1136,6 +1157,27 @@ libero_bin_in() {   # $1 = tree -> its libero binary, wherever this release put 
 # 24.04 (2026.1 is the first) may bundle one that is fine, or newer than the
 # system's, and taking THAT away would break it instead of fixing it.
 stdcxx_too_old() { ! grep -aq 'GLIBCXX_3\.4\.30' "$1" 2>/dev/null; }
+
+# WHICH copy may go. Only Libero's own: 64-bit, inside the libero binary's own
+# subtree (Libero_SoC/Designer, or Libero/ in newer layouts), and not the one a
+# bundled compiler links against. Every other copy in the tree belongs to some
+# other tool Microchip ships alongside -- a simulator's gcc, synthesis, a
+# 32-bit helper -- that loads it by its own path; taking those away is how an
+# engineer met "cannot find libstdc++" generating a file, long after fixup ran.
+# $2 is the ORIGINAL name (libstdc++.so.6), whatever the file is called now.
+stdcxx_ours() {   # $1 = Libero tree, $2 = .../libstdc++.so.6, $3 = the file as it is now
+  local b root l
+  b=$(libero_bin_in "$1"); [ -n "$b" ] || return 1
+  root=$(dirname "$(dirname "$b")")
+  case "$2" in "$root"/*) ;; *) return 1 ;; esac
+  # ELF class, byte 5: 2 = 64-bit. libero_bin is 64-bit; a 32-bit copy is not its.
+  [ "$(od -An -t u1 -j4 -N1 "$3" 2>/dev/null | tr -d ' ')" = 2 ] || return 1
+  # A libstdc++.so beside it means a compiler links against this very file.
+  for l in "$(dirname "$2")"/libstdc++.so; do
+    [ -L "$l" ] && return 1
+  done
+  return 0
+}
 
 compat_status() {
   head2 "Libero compatibility libraries"
