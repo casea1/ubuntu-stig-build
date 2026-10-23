@@ -359,6 +359,9 @@ galaxy_refresh() {
   # module. Install it AFTER the run (the checkout is current by then) so the
   # next pull is sound, and say so rather than leaving a mystery failure.
   local req="$CHECKOUT/requirements.yml" sum old
+  # legacy.yml runs on the collections bundled with 22.04's ansible package and
+  # never reads this file -- every legacy VM warned on every pull for nothing.
+  [ "$PLAYBOOK" = legacy.yml ] && return 0
   [ -n "$CHECKOUT" ] && [ -r "$req" ] || return 0
   sum=$(sha256sum "$req" | awk '{print $1}')
   old=$(cat "$STATE_DIR/requirements.sha" 2>/dev/null || echo "")
@@ -367,8 +370,16 @@ galaxy_refresh() {
   if ansible-galaxy install -r "$req" >/dev/null 2>&1; then
     printf '%s' "$sum" > "$STATE_DIR/requirements.sha"
     echo "  done. If this run failed on a missing module, re-run it-pull."
+  # Offline, which is most of the fleet: Galaxy is unreachable, but the
+  # collections installed at build time usually already satisfy the new file
+  # (a changed range, not a new collection). --offline asks exactly that, and
+  # is recorded so the box stops warning on every pull.
+  elif ansible-galaxy collection install -r "$req" --offline >/dev/null 2>&1; then
+    printf '%s' "$sum" > "$STATE_DIR/requirements.sha"
+    echo "  Galaxy unreachable, but the installed collections already satisfy it."
   else
-    printf '%s  ansible-galaxy install failed -- run it by hand: ansible-galaxy install -r %s%s\n' "$Y" "$req" "$R"
+    printf '%s  the installed collections do not satisfy requirements.yml, and Galaxy is\n' "$Y"
+    printf '  unreachable from here. See: ansible-galaxy collection list%s\n' "$R"
   fi
 }
 
