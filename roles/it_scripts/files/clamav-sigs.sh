@@ -19,6 +19,11 @@
 #   it-clamav revert [--purge]   hand scanning back to the host engine once
 #                                a fixed clamav is installed (clamav#1786)
 #   it-clamav rollback           put the previous signature set back
+#   it-clamav onaccess [status]  real-time scanning: running? through which
+#                                engine, what is watched, recent detections,
+#                                what is in quarantine
+#   it-clamav onaccess test      drop EICAR in a watched folder, prove it is
+#                                caught and quarantined, clean up
 #   --force                      install even if it is not newer than what is on disk
 #   --no-test                    skip the EICAR detection test
 set -uo pipefail
@@ -28,7 +33,7 @@ set -uo pipefail
 # lands; never remove one. cvd-sign = installs <db>-<ver>.cvd.sign files with
 # their .cvd (ClamAV 1.5 rejects a .cvd without one when MD5 is off).
 # Answered before the root re-exec below, so asking needs no sudo.
-IT_CLAMAV_FEATURES="cvd-sign"
+IT_CLAMAV_FEATURES="cvd-sign onaccess"
 [ "${1:-}" = --features ] && { printf '%s
 ' "$IT_CLAMAV_FEATURES"; exit 0; }
 
@@ -281,9 +286,12 @@ daemon_db_version() {  # what the RUNNING daemon reports, or empty
 # ClamAV hashes with, so the engine loads every signature and then scans zero
 # bytes, reporting every file OK. Assembled at runtime so this file does not
 # itself trip an AV scan of the repo.
+# The canaries live in /dev/shm, NOT /tmp: on-access scanning (clamav_onaccess)
+# watches /tmp and moved the canary to quarantine before the engine under test
+# could read it -- a FAIL from a scanner that works.
 engine_selftest() {  # -> 0 detects, 1 does not.  Sets SELFTEST_ENGINE/SELFTEST_OUT
   local td rc
-  td=$(mktemp -d /tmp/clamav-test.XXXXXX) || return 1
+  td=$(mktemp -d /dev/shm/clamav-test.XXXXXX) || return 1
   printf '%s%s' 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR' '-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' \
     > "$td/canary"
   # Same order of preference as dta-log, so the test reflects what a transfer
@@ -479,7 +487,7 @@ cmd_revert() {
 
   head2 "Checking the host engine before handing anything back"
   local td rc
-  td=$(mktemp -d /tmp/clamav-revert.XXXXXX)
+  td=$(mktemp -d /dev/shm/clamav-revert.XXXXXX)
   printf '%s%s' 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR' '-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' > "$td/canary"
   clamscan --no-summary "$td/canary" >/dev/null 2>&1; rc=$?
   rm -rf "$td"
@@ -654,7 +662,7 @@ cmd_test() {
   if [ "$SELFTEST_ENGINE" = "clamdscan (daemon)" ]; then
     head2 "Second opinion: standalone clamscan (hashes in its own process)"
     local td rc
-    td=$(mktemp -d /tmp/clamav-test2.XXXXXX)
+    td=$(mktemp -d /dev/shm/clamav-test2.XXXXXX)
     printf '%s%s' 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR' '-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' > "$td/canary"
     clamscan --no-summary "$td/canary" >/dev/null 2>&1; rc=$?
     rm -rf "$td"
@@ -1296,6 +1304,97 @@ cmd_scan() {
   say "For a transfer that needs a signed RECORD (who/what/when + hashes), use dta-log."
 }
 
+# ---- on-access (clamav_onaccess) ---------------------------------------------
+OA_UNIT=clamav-onaccess
+OA_CONF=/etc/clamav/clamonacc.conf
+OA_START=/usr/local/libexec/clamav-onaccess
+oa_opt() {  # --move | --log -> the value the start script passes clamonacc
+  sed -n "s/.*$1=\([^ \\]*\).*/\1/p" "$OA_START" 2>/dev/null | head -1
+}
+oa_paths() { awk '$1 == "OnAccessIncludePath" { print $2 }' "$OA_CONF" 2>/dev/null; }
+oa_quarantined() {  # quarantined files, newest first (clamonacc's lock files left out)
+  find "$1" -maxdepth 1 -type f ! -name '.clamav-quarantine-lock*' -printf '%T@ %TY-%Tm-%Td %TH:%TM  %f\n' 2>/dev/null \
+    | sort -rn | cut -d' ' -f2-
+}
+
+cmd_onaccess_status() {
+  head2 "On-access scanning"
+  if [ ! -r "$OA_START" ]; then
+    warn "not set up on this box -- clamav_onaccess_enabled, then sudo it-pull"
+    return 1
+  fi
+  local st q log n
+  st=$(systemctl is-active "$OA_UNIT" 2>/dev/null)
+  q=$(oa_opt --move); log=$(oa_opt --log)
+  if [ "$st" = active ]; then ok "running ($OA_UNIT, enabled: $(systemctl is-enabled "$OA_UNIT" 2>/dev/null))"
+  else
+    bad "NOT running ($OA_UNIT: $st)"
+    journalctl -u "$OA_UNIT" -b --no-pager -n 6 -o cat 2>/dev/null | sed 's/^/    /'
+  fi
+  printf '  %-18s %s\n' "engine socket" "$(awk '$1=="LocalSocket"{print $2}' /run/clamav-onaccess/clamonacc.conf 2>/dev/null)"
+  printf '  %-18s %s\n' "mode" "scan + quarantine; never blocks a file from opening"
+  printf '  %-18s %s\n' "watched" "$(oa_paths | tr '\n' ' ')"
+  # What the CURRENT run actually managed to watch -- a folder it could not
+  # (inotify limit, an odd mount) is otherwise silently unprotected.
+  if [ -r "$log" ]; then
+    local fails
+    fails=$(tac "$log" | awk '/ClamInotif: watching .\/home/ && !seen {seen=1} {print} /^-{10,}$/ && seen {exit}' \
+      | grep -E "Not watching|could not watch" | sort -u)
+    [ -n "$fails" ] && { warn "folders it could NOT watch on this start:"; printf '%s\n' "$fails" | sed 's/^/    /'; }
+  fi
+  printf '  %-18s %s\n' "inotify limit" "$(cat /proc/sys/fs/inotify/max_user_watches 2>/dev/null) folders (fs.inotify.max_user_watches)"
+
+  head2 "Recent detections  ${DIM}($log)${R}"
+  if [ -r "$log" ] && grep -q ' FOUND$' "$log"; then
+    grep -E ' FOUND$|: moved to ' "$log" | tail -12 | sed 's/^ *//; s/^/  /'
+  else
+    say "  ${DIM}none${R}"
+  fi
+
+  head2 "Quarantine  ${DIM}($q, root only)${R}"
+  n=$(oa_quarantined "$q" | grep -c . || true)
+  if [ "${n:-0}" -eq 0 ]; then say "  ${DIM}empty${R}"
+  else
+    warn "$n file(s) -- each was moved out of where a user saved it:"
+    oa_quarantined "$q" | head -10 | sed 's/^/    /'
+    say "  ${DIM}restore one only after checking it: sudo mv '$q/<name>' <where it belongs>${R}"
+  fi
+  [ "$st" = active ]
+}
+
+cmd_onaccess_test() {
+  head2 "On-access detection test"
+  [ "$(systemctl is-active "$OA_UNIT" 2>/dev/null)" = active ] \
+    || die "$OA_UNIT is not running -- sudo it-clamav onaccess"
+  local q dir p f i base
+  q=$(oa_opt --move)
+  for p in /var/tmp $(oa_paths); do
+    oa_paths | grep -qx "$p" && [ -d "$p" ] && { dir=$p; break; }
+  done
+  [ -n "${dir:-}" ] || die "none of the watched folders exists"
+  base="it-clamav-onaccess-test-$(date +%Y%m%d%H%M%S).txt"; f="$dir/$base"
+  say "  writing the EICAR test string to $f"
+  printf '%s%s' 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR' '-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' > "$f"
+  for i in $(seq 1 30); do
+    [ -e "$f" ] || break
+    sleep 1
+  done
+  if [ -e "$f" ]; then
+    rm -f "$f"
+    bad "FAIL -- still in place after 30 s: on-access scanning is NOT catching files."
+    journalctl -u "$OA_UNIT" -b --no-pager -n 8 -o cat 2>/dev/null | sed 's/^/    /'
+    return 1
+  fi
+  if ls "$q/$base"* >/dev/null 2>&1; then
+    ok "PASS -- caught in ${i}s and moved to quarantine"
+    rm -f "$q/$base"*
+    say "  ${DIM}test copy removed from quarantine${R}"
+  else
+    warn "the test file vanished but is not in $q -- check: sudo it-clamav onaccess"
+    return 1
+  fi
+}
+
 # ---- dispatch ---------------------------------------------------------------
 CMD=""; ARG=""; SCAN_PATHS=()
 while [ $# -gt 0 ]; do
@@ -1304,7 +1403,10 @@ while [ $# -gt 0 ]; do
     --force)   FORCE=1; shift ;;
     --no-test) DO_TEST=0; shift ;;
     --purge)   PURGE=1; shift ;;
-    check|list|install|rollback|test|sync|revert|image-save|image-load) CMD="$1"; shift ;;
+    # `onaccess test` / `onaccess status`: the word after onaccess is its
+    # argument, not the `test` command.
+    test|status) if [ "$CMD" = onaccess ]; then ARG="$1"; else CMD="$1"; fi; shift ;;
+    check|list|install|rollback|sync|revert|image-save|image-load|onaccess) CMD="$1"; shift ;;
     # scan takes MANY paths, so it swallows the rest of the line rather than
     # the single ARG the other verbs use.
     scan) CMD=scan; shift; SCAN_PATHS=("$@"); break ;;
@@ -1324,4 +1426,10 @@ case "${CMD:-check}" in
   scan)       cmd_scan "${SCAN_PATHS[@]}" ;;
   image-save) cmd_image_save "$ARG" ;;
   image-load) cmd_image_load "$ARG" ;;
+  onaccess)
+    case "${ARG:-status}" in
+      status) cmd_onaccess_status ;;
+      test)   cmd_onaccess_test ;;
+      *) die "usage: it-clamav onaccess [status|test]" ;;
+    esac ;;
 esac

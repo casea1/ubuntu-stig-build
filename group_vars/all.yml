@@ -341,6 +341,11 @@ clamav_exclude_paths:
 # Same exclusions rendered as clamscan CLI args for the weekly full scan.
 clamav_scan_exclude_args: "{{ clamav_exclude_paths | map('regex_replace', '^', '--exclude-dir=') | join(' ') }}"
 clamav_freshclam_enabled: true
+# Real-time scanning (clamav_onaccess): files written under /home, /tmp,
+# /var/tmp, /media, /mnt and /srv are scanned by whichever clamd is live, and
+# infected ones are MOVED to a root-only quarantine. Never blocks a file from
+# opening. Paths, size limit and quarantine are in the role's defaults.
+clamav_onaccess_enabled: true
 # How often freshclam checks for definition updates per day (cron/systemd).
 clamav_freshclam_checks_per_day: 12
 

@@ -1,0 +1,31 @@
+---
+# clamav_onaccess -- real-time scanning: clamonacc watches folders and sends
+# every file written there to whichever clamd is live (the container on a FIPS
+# box, the host daemon elsewhere). Infected files are MOVED to a root-only
+# quarantine and logged. It never blocks a file from opening, so a slow or
+# restarting scanner cannot stall anyone's work. The on/off switch,
+# clamav_onaccess_enabled, is in group_vars.
+
+# What is watched, recursively, including folders created later. Not the whole
+# disk: ClamAV's guidance is specific folders, and the FPGA trees (/tools,
+# /opt/microchip, ~150 GB of vendor binaries) would cost real performance for
+# nothing. A drive mounted AFTER the scanner started is not watched until it
+# restarts -- clamonacc marks directories, and a mount covers the one it marked.
+clamav_onaccess_paths:
+  - /home
+  - /tmp
+  - /var/tmp
+  - /media
+  - /mnt
+  - /srv
+
+# Under the watched folders, but not scanned (OnAccessExcludePath).
+clamav_onaccess_exclude_paths: []
+
+# Root-only. Moved files keep their name; a second of the same name gets .001.
+clamav_onaccess_quarantine_dir: /var/lib/clamav-quarantine
+
+# Files larger than this are not scanned on access (clamonacc's default is 5M).
+clamav_onaccess_max_file_size: 25M
+
+clamav_onaccess_log: /var/log/clamav/clamonacc.log

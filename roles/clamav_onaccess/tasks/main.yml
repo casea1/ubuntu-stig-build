@@ -1,0 +1,124 @@
+---
+# =============================================================================
+# clamav_onaccess -- real-time scanning (clamonacc), scan + quarantine, never
+# blocking. Runs after clamav_container, so whichever engine scans on this box
+# is settled; the start script picks its socket at every start anyway.
+#
+# Off: removed every pull while off, never only on the pull that turned it off.
+# The quarantine folder is NEVER removed -- it is evidence.
+# =============================================================================
+
+- name: "ONACCESS | Is clamonacc installed? (clamav-daemon)"
+  ansible.builtin.stat:
+    path: /usr/sbin/clamonacc
+  register: _oa_bin
+
+- name: "ONACCESS | clamonacc is not installed -- nothing to run"
+  ansible.builtin.debug:
+    msg: >-
+      /usr/sbin/clamonacc is missing (it ships in clamav-daemon), so on-access
+      scanning is not running here. `sudo it-pull full` installs the package.
+  when:
+    - clamav_onaccess_enabled | bool
+    - not _oa_bin.stat.exists
+
+- name: "ONACCESS | On"
+  when:
+    - clamav_onaccess_enabled | bool
+    - _oa_bin.stat.exists
+  block:
+    - name: "ONACCESS | Quarantine ({{ clamav_onaccess_quarantine_dir }}, root only)"
+      ansible.builtin.file:
+        path: "{{ clamav_onaccess_quarantine_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: "ONACCESS | What is watched (/etc/clamav/clamonacc.conf)"
+      ansible.builtin.template:
+        src: clamonacc.conf.j2
+        dest: /etc/clamav/clamonacc.conf
+        owner: root
+        group: root
+        mode: "0644"
+      notify: restart clamav-onaccess
+
+    - name: "ONACCESS | /usr/local/libexec"
+      ansible.builtin.file:
+        path: /usr/local/libexec
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: "ONACCESS | Start script (picks the live clamd)"
+      ansible.builtin.template:
+        src: clamav-onaccess.j2
+        dest: /usr/local/libexec/clamav-onaccess
+        owner: root
+        group: root
+        mode: "0755"
+      notify: restart clamav-onaccess
+
+    - name: "ONACCESS | Unit"
+      ansible.builtin.template:
+        src: clamav-onaccess.service.j2
+        dest: /etc/systemd/system/clamav-onaccess.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify: restart clamav-onaccess
+
+    - name: "ONACCESS | Rotate the detection log"
+      ansible.builtin.copy:
+        dest: /etc/logrotate.d/clamav-onaccess
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by ansible (clamav_onaccess).
+          {{ clamav_onaccess_log }} {
+              weekly
+              rotate 12
+              compress
+              delaycompress
+              missingok
+              notifempty
+              create 0640 root adm
+              copytruncate
+          }
+
+    # The packaged unit would run a SECOND clamonacc against the masked daemon.
+    - name: "ONACCESS | Keep the packaged clamav-clamonacc unit off"
+      ansible.builtin.systemd:
+        name: clamav-clamonacc
+        enabled: false
+        state: stopped
+      failed_when: false
+
+    - name: "ONACCESS | Running"
+      ansible.builtin.systemd:
+        name: clamav-onaccess
+        enabled: true
+        state: started
+        daemon_reload: true
+
+- name: "ONACCESS | Off -- stop it"
+  ansible.builtin.systemd:
+    name: clamav-onaccess
+    enabled: false
+    state: stopped
+  failed_when: false
+  when: not (clamav_onaccess_enabled | bool)
+
+- name: "ONACCESS | Off -- remove what it placed (the quarantine stays)"
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/clamav-onaccess.service
+    - /usr/local/libexec/clamav-onaccess
+    - /etc/clamav/clamonacc.conf
+    - /etc/logrotate.d/clamav-onaccess
+  when: not (clamav_onaccess_enabled | bool)

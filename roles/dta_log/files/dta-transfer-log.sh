@@ -108,7 +108,9 @@ sig_age() {  # -> "daily.cld 2026-08-20 (6 days old)" | "NO SIGNATURE DATABASE"
 # itself be flagged by every AV product that scanned the repo.
 engine_selftest() {  # engine name -> 0 detects, 1 does not
   local td out rc
-  td=$(mktemp -d /tmp/dta-canary.XXXXXX) || return 1
+  # /dev/shm, not /tmp: on-access scanning watches /tmp and quarantined the
+  # canary before this test could scan it.
+  td=$(mktemp -d /dev/shm/dta-canary.XXXXXX) || return 1
   printf '%s%s' 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR' '-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' \
     > "$td/canary"
   out=$(scan_with "$1" --no-summary "$td/canary" 2>&1); rc=$?

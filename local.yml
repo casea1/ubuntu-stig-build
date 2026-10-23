@@ -179,6 +179,10 @@
       when:
         - is_development or is_emi or is_ai
         - clamav_container_enabled | default(true) | bool
+    # Real-time scanning. After clamav_container, which settles the engine;
+    # untagged, so a light pull turns it on or off. Its own switch is inside.
+    - role: clamav_onaccess         # clamonacc: scan + quarantine on write, never blocks
+      when: is_development or is_emi or is_ai
     # BEFORE fpga_tools, which turns on i386 multiarch. libgcrypt20 is
     # Multi-Arch: same and the fips-updates suite is amd64-only, so once an
     # i386 copy exists apt can no longer move the amd64 one to the FIPS

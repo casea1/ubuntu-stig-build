@@ -2567,6 +2567,27 @@ sudo it-clamav test               # must PASS
 
 `install` validates the CVD's digital signature before touching the live database, backs up the old set, and confirms with an EICAR detection test. `it-clamav rollback` restores the previous set.
 
+### Real-time (on-access) scanning
+
+On every development, EMI and AI box, files written under `/home`, `/tmp`,
+`/var/tmp`, `/media`, `/mnt` and `/srv` are scanned as they are saved, by
+whichever engine scans on that box (the container on FIPS boxes). An infected
+file is **moved** to `/var/lib/clamav-quarantine` (root only) and logged; a
+file is never held shut waiting for the scanner.
+
+```bash
+sudo it-clamav onaccess          # running?, what it watches, recent detections, quarantine
+sudo it-clamav onaccess test     # must PASS: EICAR dropped in a watched folder is quarantined
+```
+
+| | |
+|---|---|
+| **A user says a file vanished** | `sudo it-clamav onaccess` lists it under recent detections and in quarantine. Restore only after checking it: `sudo mv /var/lib/clamav-quarantine/<name> <where it belongs>` |
+| **"folders it could NOT watch"** | usually the inotify limit on a home folder with a huge tree (`fs.inotify.max_user_watches`), or an unusual mount. Everything else is still watched |
+| **A USB drive** | mounted AFTER the service started is not watched until `sudo systemctl restart clamav-onaccess`. Scan transfers with `dta-log` / `it-clamav scan` as before |
+| **Turn it off on one box** | `clamav_onaccess_enabled: false` in `/opt/it/site.yml`, then `sudo it-pull`. The quarantine is kept |
+
+
 **Only `daily` ages meaningfully.** `main` and `bytecode` are published a couple of times a *year*, so a build date months back is normal. If `daily` is current, freshclam ran, and freshclam checks all three.
 
 ## 4.4 Run apt off the local repo (standalone / EMI)

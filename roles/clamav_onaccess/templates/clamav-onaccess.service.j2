@@ -1,0 +1,19 @@
+# Managed by ansible (clamav_onaccess) -- do not edit by hand.
+#
+# NOT the packaged clamav-clamonacc.service: that one Requires clamav-daemon,
+# which is masked on every box where the containerised engine scans.
+[Unit]
+Description=ClamAV on-access scanning (scan and quarantine; never blocks)
+Documentation=man:clamonacc(8)
+After=clamav-container.service clamav-daemon.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/clamav-onaccess
+# A scanner restart (it-clamav install) or a slow first load: keep trying.
+Restart=always
+RestartSec=30
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

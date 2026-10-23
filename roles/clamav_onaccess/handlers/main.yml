@@ -1,0 +1,7 @@
+---
+- name: restart clamav-onaccess
+  ansible.builtin.systemd:
+    name: clamav-onaccess
+    state: restarted
+    daemon_reload: true
+  when: clamav_onaccess_enabled | default(true) | bool

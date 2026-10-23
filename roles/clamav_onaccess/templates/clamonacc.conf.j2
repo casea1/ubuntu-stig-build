@@ -1,0 +1,16 @@
+# Managed by ansible (clamav_onaccess) -- do not edit by hand.
+# clamonacc's settings. LocalSocket is NOT here: clamav-onaccess adds whichever
+# clamd is live when it starts (the container's or the host's).
+{% for p in clamav_onaccess_paths %}
+OnAccessIncludePath {{ p }}
+{% endfor %}
+{% for p in clamav_onaccess_exclude_paths %}
+OnAccessExcludePath {{ p }}
+{% endfor %}
+# Scan and report; never hold a file shut waiting for the scanner.
+OnAccessPrevention no
+# Extra scanning re-scans on inotify events as well as fanotify ones: the same
+# file twice at once, and the two quarantine moves collide (measured).
+OnAccessExtraScanning no
+OnAccessExcludeUname clamav
+OnAccessMaxFileSize {{ clamav_onaccess_max_file_size }}

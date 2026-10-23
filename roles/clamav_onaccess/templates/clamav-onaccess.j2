@@ -1,0 +1,39 @@
+#!/bin/sh
+# Managed by ansible (clamav_onaccess) -- do not edit by hand.
+#
+# Starts clamonacc against whichever clamd is live NOW: the containerised one
+# on a FIPS box (its socket), the host daemon otherwise. Decided at every
+# start, so it-clamav revert / a new container needs no pull to follow.
+# --fdpass: the container sees none of the host's paths; it reads the file
+# through the descriptor clamonacc hands it.
+set -eu
+
+BASE=/etc/clamav/clamonacc.conf
+RUN=/run/clamav-onaccess
+CTR=/etc/clamav/clamd-container.conf
+
+sock=""
+[ -r "$CTR" ] && sock=$(awk '$1 == "LocalSocket" { print $2; exit }' "$CTR")
+[ -n "$sock" ] || sock=$(awk '$1 == "LocalSocket" { print $2; exit }' /etc/clamav/clamd.conf 2>/dev/null)
+[ -n "$sock" ] || { echo "no LocalSocket in $CTR or /etc/clamav/clamd.conf" >&2; exit 1; }
+
+# clamd holds ~2 GB of signatures and takes minutes to load them.
+i=0
+while [ ! -S "$sock" ]; do
+  i=$((i + 1))
+  [ "$i" -ge 600 ] && { echo "clamd socket $sock never appeared -- is the scanner running? sudo it-clamav check" >&2; exit 1; }
+  sleep 1
+done
+
+install -d -m 0700 "$RUN"
+# clamonacc refuses to watch clamd's TemporaryDirectory (default /tmp), so /tmp
+# went unwatched. Neither engine here writes temp files there: the container's
+# /tmp is /run/clamav-container, and the host clamd runs as clamav, whose file
+# events are excluded (OnAccessExcludeUname). Name a private directory instead.
+{ printf 'LocalSocket %s\nTemporaryDirectory %s\n' "$sock" "$RUN"; cat "$BASE"; } > "$RUN/clamonacc.conf"
+echo "clamav-onaccess: scanning through $sock"
+
+exec /usr/sbin/clamonacc --foreground --fdpass --wait --ping 60:5 \
+  --config-file="$RUN/clamonacc.conf" \
+  --move={{ clamav_onaccess_quarantine_dir }} \
+  --log={{ clamav_onaccess_log }}
