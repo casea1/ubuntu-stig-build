@@ -148,6 +148,30 @@
         group: root
         mode: "0755"
 
+    # xrdp runs as the unprivileged xrdp user and cannot CREATE /var/log/xrdp.log
+    # -- the package makes it once, at install. When anything later deletes it
+    # (a log cleanup; the package ships no logrotate rule), xrdp dies at start
+    # with "error opening log file" and takes sesman with it (BindsTo), while
+    # sesman's own log, made by root, is back. Re-made before every start, as
+    # root (the unit has PermissionsStartOnly), never truncated. $$ is systemd's
+    # escape for a literal $ -- a bare $f would be expanded by systemd itself.
+    - name: "LEGACY | RDP -- xrdp's log exists before xrdp starts"
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/xrdp.service.d/it-xrdp-log.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by ansible (legacy) -- removed when RDP is turned off.
+          [Service]
+          ExecStartPre=/bin/sh -c 'f=/var/log/xrdp.log; [ -e "$$f" ] || install -m 0640 -o xrdp -g adm /dev/null "$$f"; chown xrdp:adm "$$f"'
+      register: _legacy_rdp_dropin
+
+    - name: "LEGACY | RDP -- reload units"
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: _legacy_rdp_dropin is changed
+
     # started, never restarted: see the header.
     - name: "LEGACY | RDP -- xrdp running"
       ansible.builtin.systemd:
@@ -210,3 +234,4 @@
         - /usr/local/bin/it-desktop
         - /etc/polkit-1/localauthority/50-local.d/45-it-xrdp.pkla
         - /etc/stig-build/legacy-rdp
+        - /etc/systemd/system/xrdp.service.d/it-xrdp-log.conf

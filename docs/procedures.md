@@ -3534,7 +3534,7 @@ sudo it-xrdp                        # status: services, port, sessions, default 
 | | |
 |---|---|
 | **Desktop** | `xfce`, or `gnome` only where the VM already has GNOME -- a full GNOME desktop is ~1 GB and is never installed by this. `sudo it-xrdp default xfce\|gnome` changes the VM's default now; each user can pick their own with `it-desktop xfce\|gnome` |
-| **What it sets up** | xrdp + xorgxrdp, XFCE with a screen lock matching GNOME's idle time (locked for users, AC-11), the desktop selector, and a polkit `.pkla` so a session does not open on a colord password prompt (22.04's polkit is 0.105 -- no JS rules) |
+| **What it sets up** | xrdp + xorgxrdp, XFCE with a screen lock matching GNOME's idle time (locked for users, AC-11), the desktop selector, a polkit `.pkla` so a session does not open on a colord password prompt (22.04's polkit is 0.105 -- no JS rules), and a unit drop-in that re-creates `/var/log/xrdp.log` before every start: xrdp runs as user `xrdp` and cannot create it, so once anything deletes it xrdp dies with "error opening log file" and sesman follows ("pid file not found") |
 | **What it leaves alone** | `xrdp.ini`, `sesman.ini` and PAM -- the package defaults. A sesman restart would end every live session |
 | **Firewall** | only if the VM's ufw is active: 3389 rate-limited from `legacy_rdp_allow_from` (default any) |
 | **Off** | `sudo it-xrdp disable` -- the pull **stops xrdp, which ends every open RDP session**, and removes what it placed and the ufw rule. Packages stay |

@@ -210,7 +210,15 @@ cmd_status() {
     fi
   done
   if ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE ':3389$'; then ok "listening on 3389"
-  else warn "nothing listening on 3389"; fi
+  else
+    warn "nothing listening on 3389"
+    # The reason, so nobody has to go and find it.
+    if [ -x /usr/sbin/xrdp ]; then
+      [ -e /var/log/xrdp.log ] || warn "/var/log/xrdp.log is missing -- xrdp (user xrdp) cannot create it"
+      say "  ${DIM}last words from xrdp / xrdp-sesman:${R}"
+      journalctl -u xrdp -u xrdp-sesman -b --no-pager -n 6 -o cat 2>/dev/null | sed 's/^/    /'
+    fi
+  fi
   printf '  %-22s %s\n' "open RDP sessions" "$(sessions)"
   printf '  %-22s %s\n' "default desktop" \
     "$(sed -n 's/^desktop=//p' "$DEFAULT_FILE" 2>/dev/null || true)${DIM} (site.yml: $desktop)${R}"
