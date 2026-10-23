@@ -206,6 +206,46 @@ kill_display() {   # $1 = display number, $2 = user
   ok "display :$disp ($user) reaped"
 }
 
+# A LIVE session whose desktop is gone: its X server is up and sesman still
+# manages it, but no session manager runs on that display. Reconnecting puts
+# the user back on that X server -- a blank screen. sweep never ends a live
+# session, so this is the case it cannot fix and reset can. Not judged in the
+# first 90 s, while a desktop may still be starting.
+no_desktop() {   # $1 = display, $2 = user, $3 = Xorg pid
+  local secs p
+  secs="$(ps -o etimes= -p "$3" 2>/dev/null | tr -d ' ')"
+  [ "${secs:-0}" -ge 90 ] || return 1
+  for p in $(procs_on "$1" "$2"); do
+    case "$(cat "/proc/$p/comm" 2>/dev/null)" in
+      gnome-session*|xfce4-session|startxfce4) return 1 ;;
+    esac
+  done
+  return 0
+}
+
+# The same user at the console as well: ONE GNOME session per user, so an RDP
+# login then gets a blank screen or closes, whatever this script reaps.
+on_console() {   # $1 = user
+  loginctl list-sessions --no-legend 2>/dev/null | awk -v u="$1" '$3==u && $4=="seat0" {f=1} END {exit !f}'
+}
+
+dead_desktop_hint() {   # after a listing: what to do about NO DESKTOP sessions
+  local disp pid ppid user found=0
+  while read -r disp pid ppid user; do
+    [ -n "$disp" ] || continue
+    is_orphan "$pid" "$ppid" && continue
+    no_desktop "$disp" "$user" "$pid" || continue
+    [ "$found" = 1 ] || { say ""; found=1; }
+    warn ":$disp  $user -- the session is live but its desktop is not running."
+    say  "  Reconnecting lands on a BLANK SCREEN, and sweep leaves live sessions alone."
+    say  "  ${B}sudo it-rdp reset $user${R}   ends it (and their systemd --user bus) so the"
+    say  "  next login starts clean."
+    on_console "$user" && warn "$user is ALSO logged in at the console -- one GNOME session per user;" \
+      && say "  log that out too, or the next RDP login is blank again."
+  done < <(xrdp_xservers)
+  return 0
+}
+
 sessions_live() {   # 0 when any xrdp X server is running at all
   [ -n "$(xrdp_xservers)" ]
 }
@@ -221,11 +261,14 @@ cmd_status() {
     if is_orphan "$pid" "$ppid"; then
       orph=$((orph + 1))
       bad ":$disp  $user  pid $pid  up $age  ORPHANED (nothing is managing it)"
+    elif no_desktop "$disp" "$user" "$pid"; then
+      warn ":$disp  $user  pid $pid  up $age  NO DESKTOP (blank screen on reconnect)"
     else
       ok ":$disp  $user  pid $pid  up $age"
     fi
   done < <(xrdp_xservers)
   [ "$any" -eq 1 ] || say "  ${DIM}no RDP sessions${R}"
+  dead_desktop_hint
 
   if [ "$orph" -gt 0 ]; then
     say ""
@@ -309,6 +352,8 @@ cmd_sweep() {
   done
 
   [ "$n" -eq 0 ] && say "  ${DIM}nothing orphaned -- no live session was touched${R}"
+  # Only when someone runs it: the timer's journal does not need the advice.
+  [ -t 1 ] && dead_desktop_hint
   say ""
 }
 
