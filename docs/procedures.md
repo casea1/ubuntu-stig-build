@@ -3531,6 +3531,14 @@ pull itself still changes no account, PAM, sudo or firewall setting:
 | `it-repair` | `check` as on 24.04, minus `fips` and `creds`. `fix` repairs only `codeserver`, `rdp` and `units`; everything else is reported, never changed |
 | `it-rdp`, `it-xrdp` | RDP sessions, and turning RDP on -- below |
 
+**VS Code desktop on a legacy VM.** `code` is in the jammy mirror, so
+`sudo apt install code`. The pull has already answered the package's two
+online questions "no" -- it would otherwise add Microsoft's apt repository
+(every later `apt update` then fails offline) and a `copilot` command that
+downloads Copilot CLI -- and removes that repository where it was installed
+before the answer. Extensions: with a 24.04 box's `/opt/vscode-extensions`
+copied in, `sudo it-vscode link <user>` (no `--code-server-only`).
+
 **Not available on legacy:** `it-domain` (a join rewrites PAM and
 `nsswitch.conf`) and `it-set-classification` (legacy VMs have no
 classification banner to set).

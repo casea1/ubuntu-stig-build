@@ -1,0 +1,32 @@
+---
+# VS Code desktop (`apt install code`, from the jammy mirror) on a legacy VM.
+# Nothing is installed here -- only the two things the package itself does on
+# an offline VM, both read from its postinst:
+#   - code/add-microsoft-repo defaults to TRUE, and with no terminal (apt from
+#     a script, a pull) it is written without asking: a vscode.sources pointing
+#     at packages.microsoft.com, so every later `apt update` fails offline.
+#   - code/add-copilot-command defaults to TRUE: /usr/bin/copilot, which
+#     offers to download GitHub Copilot CLI.
+# Answered "no" before anyone installs it, every pull, whether or not code is
+# installed yet.
+- name: "LEGACY | VS Code -- do not add Microsoft's online apt repo"
+  ansible.builtin.debconf:
+    name: code
+    question: "{{ item }}"
+    vtype: boolean
+    value: "false"
+  loop:
+    - code/add-microsoft-repo
+    - code/add-copilot-command
+
+# Where it was already installed before the answer above: take the source back
+# out. Only a file that points at Microsoft's code repo -- nothing else.
+- name: "LEGACY | VS Code -- remove a Microsoft repo the package already added"
+  ansible.builtin.shell: |
+    for f in /etc/apt/sources.list.d/vscode.list /etc/apt/sources.list.d/vscode.sources; do
+      [ -f "$f" ] || continue
+      grep -qiE 'packages\.microsoft\.com/repos/code' "$f" || continue
+      rm -f "$f" && echo "REMOVED $f"
+    done
+  register: _legacy_code_src
+  changed_when: "'REMOVED' in _legacy_code_src.stdout"

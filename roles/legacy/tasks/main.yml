@@ -40,6 +40,9 @@
 - name: "LEGACY | code-server (opt-in per VM)"
   ansible.builtin.import_tasks: code_server.yml
 
+- name: "LEGACY | VS Code desktop (keep its package from going online)"
+  ansible.builtin.import_tasks: vscode.yml
+
 - name: "LEGACY | RDP + XFCE (opt-in per VM)"
   ansible.builtin.import_tasks: desktop.yml
 
