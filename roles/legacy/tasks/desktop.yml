@@ -111,6 +111,39 @@
         - { option: ls_logo_x_pos, value: "{{ dev_rdp_login_logo_x | default(25) }}" }
         - { option: ls_logo_y_pos, value: "{{ dev_rdp_login_logo_y | default(40) }}" }
 
+    # The DCSA notice over RDP. xrdp skips the GDM greeter, so its banner
+    # (banners.yml) never shows there; the 24.04 fleet's consent dialog does,
+    # at the start of every graphical session, and Decline logs out. zenity is
+    # in main; if the mirror lacks it the dialog fails OPEN and it-xrdp says so
+    # -- a missing package must not stop the rest of RDP.
+    - name: "LEGACY | RDP -- zenity (the consent dialog)"
+      ansible.builtin.apt:
+        name: zenity
+        state: present
+      register: _legacy_zenity
+      failed_when: false
+
+    - name: "LEGACY | RDP -- consent banner text"
+      ansible.builtin.copy:
+        dest: /etc/gui-consent-banner.txt
+        owner: root
+        group: root
+        mode: "0644"
+        content: "{{ dcsa_gui_banner | replace('\\n', '\n') }}\n"
+
+    - name: "LEGACY | RDP -- consent dialog at every graphical login"
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/roles/desktop_hardening/files/{{ item.src }}"
+        dest: "{{ item.dest }}"
+        owner: root
+        group: root
+        mode: "{{ item.mode }}"
+      loop:
+        - { src: gui-consent-banner.sh, dest: /usr/local/bin/gui-consent-banner.sh, mode: "0755" }
+        - { src: gui-consent-banner.desktop, dest: /etc/xdg/autostart/gui-consent-banner.desktop, mode: "0644" }
+      loop_control:
+        label: "{{ item.dest }}"
+
     - name: "LEGACY | RDP -- XFCE defaults (compositor off, one panel, left edge)"
       ansible.builtin.copy:
         src: "{{ playbook_dir }}/roles/remote_desktop/files/{{ item }}"
@@ -272,3 +305,6 @@
         - /etc/polkit-1/localauthority/50-local.d/45-it-xrdp.pkla
         - /etc/stig-build/legacy-rdp
         - /etc/systemd/system/xrdp.service.d/it-xrdp-log.conf
+        - /etc/xdg/autostart/gui-consent-banner.desktop
+        - /usr/local/bin/gui-consent-banner.sh
+        - /etc/gui-consent-banner.txt

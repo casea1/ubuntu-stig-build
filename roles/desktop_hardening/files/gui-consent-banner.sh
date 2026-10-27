@@ -55,6 +55,7 @@ fi
 # processes as a last resort.
 logger -t gui-consent-banner "consent declined by ${USER:-unknown}; logging out"
 gnome-session-quit --logout --no-prompt 2>/dev/null && exit 0
+xfce4-session-logout --logout 2>/dev/null && exit 0     # an XFCE RDP session
 [ -n "${XDG_SESSION_ID:-}" ] && loginctl terminate-session "$XDG_SESSION_ID" 2>/dev/null && exit 0
 loginctl terminate-user "$(id -u)" 2>/dev/null && exit 0
 pkill -KILL -u "$(id -un)"

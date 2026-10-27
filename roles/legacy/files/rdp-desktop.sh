@@ -223,6 +223,10 @@ cmd_status() {
   printf '  %-22s %s\n' "default desktop" \
     "$(sed -n 's/^desktop=//p' "$DEFAULT_FILE" 2>/dev/null || true)${DIM} (site.yml: $desktop)${R}"
   printf '  %-22s %s\n' "XFCE installed" "$([ -x /usr/bin/startxfce4 ] && echo yes || echo no)"
+  if [ -r /etc/xdg/autostart/gui-consent-banner.desktop ]; then
+    if command -v zenity >/dev/null 2>&1; then ok "DCSA consent dialog at every RDP login"
+    else warn "DCSA consent dialog installed but zenity is MISSING -- it is skipped (add zenity to the jammy mirror)"; fi
+  fi
   printf '  %-22s %s\n' "GNOME installed" "$(have_gnome && echo yes || echo no)"
   if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q 'Status: active'; then
     ufw status 2>/dev/null | grep -E '^3389' | sed 's/^/  ufw: /' || warn "ufw is active and has no 3389 rule"
