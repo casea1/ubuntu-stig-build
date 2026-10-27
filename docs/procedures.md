@@ -2187,7 +2187,7 @@ it in the SSP, restrict `dev_code_server_allow_from`, and expect findings.
    identifies the caller through the kernel and refuses, with the reason, anyone
    not in `sentry`, without a usable password or login shell, or in
    `dev_code_server_exclude`. The port is recorded in `/etc/code-server/ports`
-   and never changes. Then it starts their own instance and opens it. `my-ide password` shows their password, `my-ide remote` the
+   and never changes. Then it starts their own instance and opens it. `my-ide password` shows their generated password; **`my-ide password set`** lets them choose their own (their login password is fine -- it is kept only as code-server's argon2 hash, so nobody can read it back, IT included; run it again after a login-password change) and `my-ide password generate` goes back to a generated one. An admin cannot show a chosen one; `sudo it-codeserver password <user> --generate` replaces it. `my-ide remote` the
    address to use from a Windows PC (`https://<box>:<port>`, self-signed
    certificate). Nothing runs at boot. Once started it **keeps running after
    they log out or their SSH session times out** (`dev_code_server_linger_all`)

@@ -23,7 +23,10 @@
 # FOR AN ADMIN -- the whole box:
 #
 #   it-codeserver              who is running, on what, and whether it is up
-#   it-codeserver password <user>   show that user's password (root only)
+#   it-codeserver password <user>   show that user's password (root only); one
+#                                   they CHOSE (my-ide password set) is kept
+#                                   only as a hash and cannot be shown
+#   it-codeserver password <user> --generate   back to a generated one
 #   it-codeserver url <user>        the URL to hand them
 #   it-codeserver start <user>      start one in that user's own manager
 #   it-codeserver stop <user>       stop one
@@ -283,6 +286,7 @@ cmd_mine() {
   # privilege. /etc/code-server/<user>.password is the root-only copy and is
   # only reachable on the elevated path.
   pw="$(sed -nE 's/^password:[[:space:]]*//p' "$conf" 2>/dev/null | tail -1)"
+  grep -q '^hashed-password:' "$conf" 2>/dev/null && pw="the one you chose (my-ide password set)"
   [ -n "$pw" ] || { [ -r "/etc/code-server/$me.password" ] && pw="$(cat "/etc/code-server/$me.password")"; }
 
   head2 "code-server for $me"
@@ -418,12 +422,19 @@ set_linger() {   # $1 user  $2 on|off
 # Written AS THE USER: root creating paths in a home the user controls would
 # follow any symlink they planted there.
 write_conf() {   # $1 user  $2 port
-  local u="$1" p="$2" h pwf
+  local u="$1" p="$2" h pwf pwline
   h="$(getent passwd "$u" | cut -d: -f6)"; [ -n "$h" ] && [ -d "$h" ] || return 1
   pwf="/etc/code-server/$u.password"
-  [ -s "$pwf" ] || (umask 077; tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 24 > "$pwf")
-  { printf '%s\nbind-addr: %s:%s\nauth: password\npassword: %s\ncert: %s\n' \
-      "$MARK" "$CS_BIND" "$p" "$(head -1 "$pwf" | cut -d' ' -f1)" "$CS_TLS"
+  # A password the user CHOSE (my-ide password set) is only ever stored as
+  # code-server's argon2 hash -- it may well be their login password.
+  if [ -s "/etc/code-server/$u.hash" ]; then
+    pwline="hashed-password: '$(head -1 "/etc/code-server/$u.hash")'"
+  else
+    [ -s "$pwf" ] || (umask 077; tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 24 > "$pwf")
+    pwline="password: $(head -1 "$pwf" | cut -d' ' -f1)"
+  fi
+  { printf '%s\nbind-addr: %s:%s\nauth: password\n%s\ncert: %s\n' \
+      "$MARK" "$CS_BIND" "$p" "$pwline" "$CS_TLS"
     idle_line; } |
     runuser -u "$u" -- /bin/sh -c 'umask 077; d="$1/.config/code-server"
       mkdir -p "$d" && cat > "$d/config.yaml.new" && mv -f "$d/config.yaml.new" "$d/config.yaml"' sh "$h"
@@ -473,10 +484,78 @@ print(struct.unpack("3i", s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12
 s.detach()')" || { echo "NO could not identify the caller"; exit 1; }
   u="$(getent passwd "$uid" | cut -d: -f1)"
   [ -n "$u" ] || { echo "NO unknown account (uid $uid)"; exit 1; }
-  # Read (and ignore) the request line. Closing a Unix socket with unread data
-  # RESETS it, and the caller loses the answer.
-  read -r -t 5 _ || true
-  claim_for "$u"
+  # The request line. Read even when unused: closing a Unix socket with unread
+  # data RESETS it, and the caller loses the answer.
+  local req pw
+  IFS= read -r -t 5 req || true
+  case "$req" in
+    password-set)
+      IFS= read -r -t 5 pw || true
+      pw_set "$u" "$pw" ;;
+    password-generate) pw_generate "$u" ;;
+    *) claim_for "$u" ;;
+  esac
+}
+
+# ---- a password the user chooses -----------------------------------------
+# Over the claim socket, so the CALLER is the kernel's answer (SO_PEERCRED),
+# never something they typed; the password itself arrives on the socket, in
+# no argv anywhere. Stored ONLY as code-server's own argon2id hash, made with
+# the node and argon2 module code-server ships -- the one it verifies with.
+CS_NODE=/usr/lib/code-server/lib/node
+CS_ARGON2=/usr/lib/code-server/node_modules/argon2
+
+pw_minlen() {   # this box's own policy, so a login password always fits
+  local n; n=$(sed -nE 's/^[[:space:]]*minlen[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' \
+    /etc/security/pwquality.conf /etc/security/pwquality.conf.d/*.conf 2>/dev/null | tail -1)
+  echo "${n:-15}"
+}
+
+pw_ready() {   # $1 user -> port on stdout, or a NO line and failure
+  local p r
+  load_settings
+  r="$(why_not "$1")"; [ -z "$r" ] || { echo "NO $r"; return 1; }
+  p="$(ledger_get "$1")"
+  in_range "$p" || { echo "NO you have no browser IDE on this machine yet -- run my-ide first"; return 1; }
+  printf '%s' "$p"
+}
+
+pw_apply() {   # $1 user $2 port -- rewrite the config, restart a running IDE
+  write_conf "$1" "$2" || { echo "NO could not write your IDE settings -- ask IT"; return 1; }
+  systemctl --user --machine="$1@.host" try-restart code-server.service >/dev/null 2>&1 || true
+}
+
+pw_set() {   # $1 user $2 password
+  local u="$1" pw="$2" p min h
+  load_settings   # here, not only inside pw_ready: that runs in a subshell
+  p="$(pw_ready "$u")" || { echo "$p"; return 1; }
+  min="$(pw_minlen)"
+  case "$pw" in *[[:cntrl:]]*) echo "NO the password has a control character in it"; return 1 ;; esac
+  [ "${#pw}" -ge "$min" ] || { echo "NO too short -- at least $min characters (this machine's password policy)"; return 1; }
+  [ "$pw" != "$u" ] || { echo "NO it cannot be your user name"; return 1; }
+  [ -x "$CS_NODE" ] && [ -d "$CS_ARGON2" ] \
+    || { echo "NO this code-server has no argon2 module to store a chosen password safely -- ask IT"; return 1; }
+  h="$(printf '%s' "$pw" | "$CS_NODE" -e '
+    const a = require(process.argv[1]); let d = "";
+    process.stdin.on("data", c => d += c).on("end", () =>
+      a.hash(d).then(h => console.log(h), e => { console.error(e.message); process.exit(1); }));' "$CS_ARGON2" 2>/dev/null)"
+  case "$h" in '$argon2'*) ;; *) echo "NO could not store the password -- ask IT"; return 1 ;; esac
+  (umask 077; printf '%s\n' "$h" > "/etc/code-server/$u.hash") || { echo "NO could not store the password -- ask IT"; return 1; }
+  # The generated one no longer works; do not leave it lying around to be shown.
+  rm -f "/etc/code-server/$u.password"
+  pw_apply "$u" "$p" || return 1
+  logger -t it-codeserver "code-server password for $u set by $u (stored as a hash)"
+  echo "OK"
+}
+
+pw_generate() {   # $1 user -- back to a generated, showable password
+  local u="$1" p
+  load_settings   # here, not only inside pw_ready: that runs in a subshell
+  p="$(pw_ready "$u")" || { echo "$p"; return 1; }
+  rm -f "/etc/code-server/$u.hash" "/etc/code-server/$u.password"
+  pw_apply "$u" "$p" || return 1
+  logger -t it-codeserver "code-server password for $u regenerated"
+  echo "OK"
 }
 
 # Run by every pull. Prints USER/SKIP/KEPT/CLEARED lines for the play to show.
@@ -566,7 +645,17 @@ case "${1:-status}" in
       *) die "usage: it-codeserver mine [start|stop|restart|enable|disable|log]" ;;
     esac ;;
   password|passwd)
-    [ -n "${2:-}" ] || die "usage: it-codeserver password <user>"
+    [ -n "${2:-}" ] || die "usage: it-codeserver password <user> [--generate]"
+    if [ "${3:-}" = --generate ]; then
+      r="$(pw_generate "$2")"; [ "$r" = OK ] || die "${r#NO }"
+      say "new generated password for $2 -- show it: sudo it-codeserver password $2"; exit 0
+    fi
+    if [ -s "/etc/code-server/$2.hash" ]; then
+      say "$2 chose their own code-server password. It is stored only as a hash and"
+      say "cannot be shown. They can set a new one: my-ide password set"
+      say "or give them a generated one: sudo it-codeserver password $2 --generate"
+      exit 0
+    fi
     # The config is what code-server checks; the root copy only seeds it.
     pw="$(sed -nE 's/^password:[[:space:]]*//p' "$(conf_of "$2")" 2>/dev/null | tail -1)"
     f="/etc/code-server/$2.password"

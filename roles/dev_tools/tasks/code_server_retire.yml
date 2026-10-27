@@ -151,7 +151,7 @@
 - name: "CODE-SERVER-RETIRE | Find the stored passwords"
   ansible.builtin.find:
     paths: /etc/code-server
-    patterns: "*.password"
+    patterns: ["*.password", "*.hash"]   # .hash: a password the user chose
   register: _csr_pw
 
 - name: "CODE-SERVER-RETIRE | Remove the stored passwords"

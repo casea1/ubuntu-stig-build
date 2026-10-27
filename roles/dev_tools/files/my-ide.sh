@@ -6,6 +6,10 @@
 #   my-ide stop         stop it
 #   my-ide status       is it running, and where
 #   my-ide password     show the password (it is yours, kept in your own config)
+#   my-ide password set       choose your own -- your login password if you like.
+#                             Stored only as a hash: nobody can read it back,
+#                             IT included. Run it again when you change it.
+#   my-ide password generate  back to a generated one (if you forget yours)
 #   my-ide remote       the address to use from another PC on the network
 #   my-ide always       start it every time I log in
 #   my-ide never        stop doing that
@@ -49,14 +53,16 @@ MARK='# Managed by it-codeserver -- do not edit by hand.'
 # root, started by systemd for this one connection; it asks the kernel who we
 # are, so there is nothing to type and nothing to fake. A config without MARK
 # is code-server's own default (port 8080, someone else's) and is replaced.
-claim() {
+# The request goes on STDIN, not argv: `my-ide password set` sends a password
+# through here, and an argument would be readable in /proc by anyone.
+setup_req() {
   python3 -Ic 'import os, socket, sys
 p = "/run/code-server-claim.sock"
 if not os.path.exists(p):
     print("ERR the setup service is not installed or not running ({} is missing). IT: sudo it-pull, then systemctl status code-server-claim.socket".format(p)); sys.exit()
 s = socket.socket(socket.AF_UNIX); s.settimeout(45)
 try:
-    s.connect(p); s.sendall(b"claim\n")
+    s.connect(p); s.sendall(sys.stdin.buffer.read())
 except OSError as e:
     print("ERR could not reach the setup service ({}). IT: systemctl status code-server-claim.socket".format(e.strerror or e)); sys.exit()
 out = b""
@@ -73,6 +79,7 @@ if not out:
     print("ERR the setup service started but gave no answer. IT: journalctl -u code-server-claim@\\* -n 30"); sys.exit()
 sys.stdout.write(out.decode())' 2>&1
 }
+claim() { printf 'claim\n' | setup_req; }
 case "${1:-open}" in -h|--help|help) awk 'NR>1&&/^#/{sub(/^# ?/,"");print;next}NR>1{exit}' "$0"; exit 0 ;; esac
 if ! grep -qsF "$MARK" "$CONF"; then
   case "${1:-open}" in open|start) ;;
@@ -202,7 +209,11 @@ case "${1:-open}" in
     else
       printf '  %sYour IDE is running.%s\n\n    %s%s%s\n' "$G" "$R" "$B" "$LOCAL_URL" "$R"
     fi
-    printf '    password: %s%s%s\n\n' "$B" "${pass:-see $CONF}" "$R"
+    if grep -q '^hashed-password:' "$CONF" 2>/dev/null; then
+      printf '    password: %sthe one you chose%s (my-ide password set)\n\n' "$B" "$R"
+    else
+      printf '    password: %s%s%s\n\n' "$B" "${pass:-see $CONF}" "$R"
+    fi
     printf '  %s%s%s\n\n' "$DIM" "$(lifetime)" "$R" ;;
   stop)
     have_session || oops "No login session here."
@@ -220,7 +231,39 @@ case "${1:-open}" in
     printf '    when idle %s\n' "$(lifetime)"
     printf '\n' ;;
   password|pass)
-    printf '%s\n' "${pass:-}" ;;
+    case "${2:-}" in
+      "")
+        if grep -q '^hashed-password:' "$CONF" 2>/dev/null; then
+          printf '  You chose your own password. It is stored only as a hash, so it\n'
+          printf '  cannot be shown. Forgot it?  my-ide password set   (or: generate)\n'
+        else
+          printf '%s\n' "${pass:-}"
+        fi ;;
+      set)
+        [ -t 0 ] || oops "Run this in a terminal: it asks for the password, and never takes it as an argument."
+        printf '  Choose your browser-IDE password. Your login password is fine --\n'
+        printf '  it is stored only as a hash. Run this again whenever you change it.\n'
+        IFS= read -r -s -p '  New password: ' p1; echo
+        IFS= read -r -s -p '  Again:        ' p2; echo
+        [ "$p1" = "$p2" ] || oops "They do not match. Nothing was changed."
+        [ -n "$p1" ] || oops "Empty. Nothing was changed."
+        r="$(printf 'password-set\n%s\n' "$p1" | setup_req)"; p1=""; p2=""
+        case "$r" in
+          OK*) printf '  %sDone.%s Log in to the IDE with it from now on.\n' "$G" "$R"
+               running && printf '  %sYour IDE restarted to pick it up -- reload the browser tab.%s\n' "$DIM" "$R" ;;
+          NO*)  oops "Not changed: ${r#NO }" ;;
+          *)    oops "Not changed: ${r#ERR }" ;;
+        esac ;;
+      generate|new|reset)
+        r="$(printf 'password-generate\n' | setup_req)"
+        case "$r" in
+          OK*) pass="$(sed -nE 's/^password:[[:space:]]*//p' "$CONF" | tail -1)"
+               printf '  New generated password:  %s%s%s\n' "$B" "${pass:-see my-ide password}" "$R" ;;
+          NO*) oops "Not changed: ${r#NO }" ;;
+          *)   oops "Not changed: ${r#ERR }" ;;
+        esac ;;
+      *) oops "my-ide password [set|generate]" ;;
+    esac ;;
   remote|url)
     printf '%s\n' "$(lan_url)"
     printf '  %sExpect a certificate warning from another PC -- the certificate is%s\n' "$DIM" "$R"
