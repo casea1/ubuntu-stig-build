@@ -5,9 +5,9 @@
 # whose own xrdp predates this is left exactly as it is, on and off.
 #
 # What it deliberately does NOT do, unlike the 24.04 remote_desktop role:
-#   - edit xrdp.ini or sesman.ini. Any sesman.ini change wants a sesman restart,
-#     and restarting xrdp-sesman orphans every live session (CLAUDE.md). The
-#     package defaults work.
+#   - edit sesman.ini, or anything in xrdp.ini beyond the login screen's look.
+#     A sesman.ini change wants a sesman restart, and restarting xrdp-sesman
+#     orphans every live session (CLAUDE.md). The package defaults work.
 #   - touch PAM (no keyring hook, no group restriction) -- this profile's promise.
 #   - install GNOME. `gnome` is offered only where the VM already has it.
 
@@ -82,6 +82,34 @@
           ResultAny=no
           ResultInactive=no
           ResultActive=yes
+
+    # The 24.04 fleet's login screen: same colours, title and GE Aerospace logo
+    # (group_vars dev_rdp_login_*), and jammy's 0.9.17 has every ls_* key.
+    # Login-screen keys ONLY -- read by xrdp for each new connection, so no
+    # restart and no live session touched. Nothing else in xrdp.ini changes.
+    - name: "LEGACY | RDP -- login-screen logo"
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/roles/remote_desktop/files/{{ dev_rdp_login_logo_src | default('GE-Aerospace-Logo.bmp') }}"
+        dest: /etc/xrdp/login-logo.bmp
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: "LEGACY | RDP -- login-screen colours, title and logo"
+      community.general.ini_file:
+        path: /etc/xrdp/xrdp.ini
+        section: Globals
+        option: "{{ item.option }}"
+        value: "{{ item.value }}"
+        no_extra_spaces: true     # key=value, as the rest of jammy's file is
+        mode: "0644"
+      loop:
+        - { option: ls_top_window_bg_color, value: "{{ dev_rdp_login_bg_color | default('001f3f') }}" }
+        - { option: ls_bg_color, value: "{{ dev_rdp_login_box_color | default('ffffff') }}" }
+        - { option: ls_title, value: "{{ dev_rdp_login_title | default('Authorized Use Only') }}" }
+        - { option: ls_logo_filename, value: /etc/xrdp/login-logo.bmp }
+        - { option: ls_logo_x_pos, value: "{{ dev_rdp_login_logo_x | default(25) }}" }
+        - { option: ls_logo_y_pos, value: "{{ dev_rdp_login_logo_y | default(40) }}" }
 
     - name: "LEGACY | RDP -- XFCE defaults (compositor off, one panel, left edge)"
       ansible.builtin.copy:
