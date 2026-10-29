@@ -180,6 +180,72 @@
   changed_when: false
   failed_when: false
 
+# it-ai-backup weekly: OPT-IN per AI node. The units are placed on every AI
+# node, so `it-ai-backup schedule on` works without a pull; the timer is
+# enabled only where ai_backup_schedule_enabled is true (which that command
+# also writes to site.yml). Not an AI node: both removed.
+- name: "IT-SCRIPTS | it-ai-backup weekly units (AI nodes)"
+  ansible.builtin.copy:
+    dest: "/etc/systemd/system/{{ item.name }}"
+    owner: root
+    group: root
+    mode: "0644"
+    content: "{{ item.content }}"
+  loop:
+    - name: it-ai-backup.service
+      content: |
+        # Managed by ansible (it_scripts) -- do not edit by hand.
+        [Unit]
+        Description=Weekly AI-stack backup (it-ai-backup run --scheduled)
+        After=docker.service
+        Wants=docker.service
+
+        [Service]
+        Type=oneshot
+        # A run the timer caught up on at boot (Persistent) waits until the box
+        # has been up 15 min -- the Postgres containers may not be running yet.
+        ExecStartPre=/bin/sh -c 'u=$$(cut -d. -f1 /proc/uptime); [ "$$u" -ge 900 ] || sleep $$((900 - u))'
+        ExecStart={{ it_scripts_dir }}/ai-backup.sh run --scheduled
+        TimeoutStartSec=infinity
+    - name: it-ai-backup.timer
+      content: |
+        # Managed by ansible (it_scripts) -- do not edit by hand.
+        [Unit]
+        Description=Weekly AI-stack backup
+
+        [Timer]
+        OnCalendar={{ ai_backup_calendar | default('Sun *-*-* 01:30:00') }}
+        RandomizedDelaySec=15min
+        Persistent=true
+
+        [Install]
+        WantedBy=timers.target
+  loop_control:
+    label: "{{ item.name }}"
+  register: _aib_units
+  when: it_scripts_ai_enabled | bool
+
+- name: "IT-SCRIPTS | Reload units (it-ai-backup)"
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when:
+    - it_scripts_ai_enabled | bool
+    - _aib_units is changed
+
+- name: "IT-SCRIPTS | it-ai-backup weekly -> {{ 'on' if ai_backup_schedule_enabled | default(false) | bool else 'off' }}"
+  ansible.builtin.systemd:
+    name: it-ai-backup.timer
+    enabled: "{{ ai_backup_schedule_enabled | default(false) | bool }}"
+    state: "{{ 'started' if ai_backup_schedule_enabled | default(false) | bool else 'stopped' }}"
+  when: it_scripts_ai_enabled | bool
+
+- name: "IT-SCRIPTS | it-ai-backup weekly units -- not an AI node"
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ item }}"
+    state: absent
+  loop: [it-ai-backup.timer, it-ai-backup.service]
+  when: not (it_scripts_ai_enabled | bool)
+
 - name: "IT-SCRIPTS | Where the scripts are"
   ansible.builtin.debug:
     msg: >-

@@ -3998,7 +3998,7 @@ its members are kept, so `on` restores them.
 
 ## 5.12 Back up the AI databases (`it-ai-backup`)
 
-`it-ai-backup` backs up what cannot be re-downloaded, and only when you run it.
+`it-ai-backup` backs up what cannot be re-downloaded: when you run it, and weekly on a node where the schedule is turned on (opt-in, below).
 It finds the work on the box itself, so the same command is right on both nodes:
 
 | Node | Backed up |
@@ -4074,6 +4074,22 @@ From then on: `sudo it-ai-backup run --send`. Each node lands in its own
 folder (`D:\Backups\AI\dev-ai1\dev-ai1-<date>\`). `MANIFEST.txt` in each has a
 SHA-256 per file — `Get-FileHash <file>` on Windows should match. Nothing ages
 out copies on the Windows side.
+
+### Weekly, automatically (opt-in, per node)
+
+```bash
+sudo it-ai-backup schedule on      # now, and in site.yml so pulls keep it
+sudo it-ai-backup schedule         # on/off, next run, how the last one went
+sudo it-ai-backup schedule off
+```
+
+Sunday 01:30 (plus up to 15 minutes) by default -- `ai_backup_calendar`. Each
+run is `it-ai-backup run` with every safety above, and **sends over SFTP when
+the destination above is set up**; until then it keeps the backup on the node
+(3 kept) and says so in `it-ai-backup`. A run missed because the node was off
+happens at the next boot, once the node has been up 15 minutes. A failed run
+(including a failed send) shows in `sudo it-ai-backup` and
+`journalctl -u it-ai-backup`.
 
 ### Restore
 

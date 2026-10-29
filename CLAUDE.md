@@ -221,7 +221,7 @@ Start with `README.md`, then `docs/`. Do not duplicate those here.
   a full disk is the one way a backup can take Docker down. `verify` restores
   into a throwaway `--network none` container of the same image (`--pull
   never`). Nothing stops a container; restoring INTO a live one is a documented
-  manual step (procedures.md §5.12), never a command.
+  manual step (procedures.md §5.12), never a command. Weekly runs are OPT-IN per node (`it-ai-backup schedule on`); a scheduled run sends over SFTP only when `dest` is set up.
 
 - **XFCE is an RDP-only option (`rdp_desktop: xfce`, `it-desktop`).** Four
   things not to undo (trap 12aj): the ONE panel sits on the LEFT edge because the

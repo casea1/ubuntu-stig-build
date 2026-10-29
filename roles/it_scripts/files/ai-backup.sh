@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # it-ai-backup -- back up the AI stack's databases and data volumes, and send
-# them to another machine (a Windows host over SFTP). Run by hand; nothing
-# schedules it.
+# them to another machine (a Windows host over SFTP). By hand, or WEEKLY where
+# an admin turns the schedule on (opt-in per AI node).
 #
 # Usage:
 #   it-ai-backup                    what this node backs up, sizes, free space,
@@ -17,6 +17,11 @@
 #                                   svc@winhost:/D:/Backups/AI  (leading slash)
 #   it-ai-backup test               check the destination without sending
 #   it-ai-backup list               the backups on disk
+#   it-ai-backup schedule [on|off]  the weekly backup (ai_backup_calendar,
+#                                   Sunday 01:30 by default): show, or turn it
+#                                   on/off now AND in site.yml so pulls keep it.
+#                                   A scheduled run sends over SFTP when `dest`
+#                                   is set up, and keeps it local otherwise.
 #
 # WHAT IS BACKED UP, found on the box, not configured per node:
 #   * every database in every RUNNING Postgres container (image name contains
@@ -228,6 +233,11 @@ cmd_run() {
     case "$a" in
       --send) send=1 ;;
       --db-only) dbonly=1 ;;
+      # The weekly timer: send when a destination is set up, otherwise keep it
+      # local and say so -- not a failure every week before anyone ran `dest`.
+      --scheduled)
+        if [ -n "$DEST" ] && [ -r "$KEY" ]; then send=1
+        else log "scheduled run: no SFTP destination set up -- kept on this box only"; fi ;;
       *) die "unknown option: $a" ;;
     esac
   done
@@ -352,6 +362,63 @@ cmd_send() {
     say "  Check the destination: it-ai-backup test"
     return 1
   fi
+}
+
+# ---------------------------------------------------------------------------
+# schedule (the weekly timer the pull places on every AI node, off unless on)
+# ---------------------------------------------------------------------------
+TIMER=it-ai-backup.timer
+SITE_YML=/opt/it/site.yml
+
+site_set() {   # key value -- so the next pull keeps what was chosen here
+  install -d -o root -g "$(stat -c %G /opt/it 2>/dev/null || echo sudo)" -m 2770 /opt/it 2>/dev/null
+  touch "$SITE_YML" 2>/dev/null || return 1
+  if grep -qE "^$1[[:space:]]*:" "$SITE_YML"; then
+    sed -i -E "s|^$1[[:space:]]*:.*|$1: $2|" "$SITE_YML"
+  else
+    printf '\n# Set by it-ai-backup schedule.\n%s: %s\n' "$1" "$2" >> "$SITE_YML"
+  fi
+}
+
+schedule_show() {
+  head2 "Weekly schedule"
+  if ! systemctl cat "$TIMER" >/dev/null 2>&1; then
+    warn "not installed -- an ansible-pull on this AI node places it"; return 0
+  fi
+  local en next res when
+  en=$(systemctl is-enabled "$TIMER" 2>/dev/null)
+  if [ "$en" = enabled ]; then
+    next=$(systemctl show "$TIMER" -p NextElapseUSecRealtime --value 2>/dev/null)
+    ok "on -- next run: ${next:-unknown}"
+  else
+    note "off -- turn it on: it-ai-backup schedule on"
+  fi
+  when=$(systemctl show it-ai-backup.service -p ExecMainStartTimestamp --value 2>/dev/null)
+  res=$(systemctl show it-ai-backup.service -p Result --value 2>/dev/null)
+  if [ -n "$when" ] && [ "$when" != n/a ]; then
+    if [ "$res" = success ]; then ok "last scheduled run: $when -- OK"
+    else bad "last scheduled run: $when -- $res. See: journalctl -u it-ai-backup -n 40"; fi
+  fi
+  [ -n "$DEST" ] || note "no SFTP destination yet, so scheduled backups stay on this box -- it-ai-backup dest <user@host:/path>"
+}
+
+cmd_schedule() {
+  case "${1:-}" in
+    "") schedule_show ;;
+    on)
+      systemctl cat "$TIMER" >/dev/null 2>&1 || die "the timer is not installed yet -- run an ansible-pull on this AI node first."
+      systemctl enable --now "$TIMER" >/dev/null 2>&1 || die "could not enable $TIMER"
+      log "schedule: on"
+      if site_set ai_backup_schedule_enabled true; then ok "weekly backup on (also in $SITE_YML, so pulls keep it)"
+      else warn "weekly backup on NOW, but $SITE_YML could not be written -- the next pull turns it off"; fi
+      schedule_show ;;
+    off)
+      systemctl disable --now "$TIMER" >/dev/null 2>&1 || true
+      log "schedule: off"
+      if site_set ai_backup_schedule_enabled false; then ok "weekly backup off (also in $SITE_YML). Backups on disk are kept."
+      else warn "weekly backup off NOW, but $SITE_YML could not be written -- a pull may turn it back on"; fi ;;
+    *) die "usage: it-ai-backup schedule [on|off]" ;;
+  esac
 }
 
 # ---------------------------------------------------------------------------
@@ -544,6 +611,7 @@ cmd_status() {
   else
     warn "not set -- it-ai-backup dest <user@host:/path>   (backups stay on this box)"
   fi
+  schedule_show
   say ""
 }
 
@@ -555,6 +623,7 @@ case "${1:-status}" in
   dest)           shift; cmd_dest "$@" ;;
   test)           cmd_test ;;
   list)           cmd_list ;;
+  schedule)       shift; cmd_schedule "$@" ;;
   -h|--help|help) usage ;;
   *)              die "unknown command: $1  (try: it-ai-backup --help)" ;;
 esac

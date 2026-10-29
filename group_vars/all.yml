@@ -1520,6 +1520,13 @@ ai_stacks_need_fips:
   system1: [vllm-gptoss, vllm-granite]
   system2: [vllm-embed, vllm-reranker, vllm-vision, vllm-gpt-oss-20b, docling]
 
+# ---- AI backups (it-ai-backup) -- ai profile ---------------------------------
+# Weekly, OPT-IN per AI node: `sudo it-ai-backup schedule on` (writes this to
+# site.yml too), or set it here / in site.yml. Each run sends over SFTP when
+# `it-ai-backup dest` is set up and keeps the backup on the box otherwise.
+ai_backup_schedule_enabled: false
+ai_backup_calendar: "Sun *-*-* 01:30:00"    # systemd OnCalendar (+ up to 15 min random)
+
 # ---- AI architect / ops read access (ai profile) ----------------------------
 # Read + write on /opt/stacks and /opt/docker for the people who manage the AI
 # stack: group `aiops`, by POSIX ACL, plus a sudo grant of look-only it-*
