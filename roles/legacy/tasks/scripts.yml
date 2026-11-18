@@ -28,6 +28,18 @@
   when: not (item.shared | default(true))
   tags: [scripts]
 
+# Not every 22.04 VM has it (base-files makes it only when /usr/local was
+# writable at install), and a link into a missing folder fails as
+# "No such file or directory: /opt/it/scripts/<x> -> /usr/local/sbin/<y>".
+- name: "LEGACY | /usr/local/sbin"
+  ansible.builtin.file:
+    path: /usr/local/sbin
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  tags: [scripts]
+
 - name: "LEGACY | Commands"
   ansible.builtin.file:
     src: "/opt/it/scripts/{{ item.file }}"
