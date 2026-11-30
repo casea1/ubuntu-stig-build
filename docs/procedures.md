@@ -2240,6 +2240,22 @@ and, offline, has nowhere to go anyway.
 > Offline boxes get the extension only in a shared store built online -- a
 > fresh build, or a store copied from one (see the legacy steps in 4.4e).
 
+## 3.6d Engineers restarting their own workstation (`it-reboot`)
+
+Members of `sentry` can restart a **bare-metal development or EMI** box without an admin. Not placed on VMs (restart those from the host), the AI nodes, baseline or legacy.
+
+```bash
+it-reboot            # asks for a reason, warns, restarts in 1 minute
+it-reboot --now      # straight away -- only when nobody else is logged in
+it-reboot --force    # others ARE logged in: warns them, restarts in 1 minute
+it-reboot cancel     # cancel a restart it-reboot scheduled
+it-reboot status     # who is on, and any restart already scheduled
+```
+
+It refuses while a baseline pull or apt/dpkg is running, and refuses (naming them) when anyone else is logged in unless `--force`. The warning goes out as `wall` to terminals and SSH, and as a desktop notification to every RDP or console desktop. The reason is required and is logged with the caller's name: `journalctl -t it-reboot`, plus the sudo record in `/var/log/sudo.log`. It cannot cancel a restart an admin scheduled.
+
+The grant is `/etc/sudoers.d/60-sentry-reboot`, written by `it_scripts` and removed on any box that should not have it. Turn it off for a profile with `it_reboot_enabled: false`.
+
 ## 3.7 Create a user account
 
 ```bash

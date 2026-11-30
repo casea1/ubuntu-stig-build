@@ -14,6 +14,12 @@ it_scripts_ai_enabled: "{{ is_ai | default(false) | bool }}"
 # classified-capable and unclassified variants) and REMOVED everywhere else.
 it_scripts_emi_enabled: "{{ is_emi | default(false) | bool }}"
 
+# it-reboot: the engineers' own restart (sentry, through a sudoers grant naming
+# each form). Development and EMI, and only where the pull finds bare metal --
+# a VM is restarted from its host. Elsewhere the command and grant are REMOVED.
+it_reboot_enabled: "{{ (is_development | default(false) | bool) or (is_emi | default(false) | bool) }}"
+it_reboot_group: sentry
+
 # Command names this repo USED to install. Ansible only ever creates, so a box
 # that received one keeps it forever unless it is named here: a stale symlink is
 # a second, unmaintained way to run the same tool, and it is not covered by the

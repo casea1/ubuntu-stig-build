@@ -363,6 +363,25 @@ is true, and actively removed elsewhere (including on a rebuild as `emi-unclass`
 Turn it off with `offline_repo_dta_load_enabled: false`, at the cost of the
 two-copy workflow above.
 
+### The engineers' restart grant (`it-reboot`)
+
+`/etc/sudoers.d/60-sentry-reboot`, written by `it_scripts` on **bare-metal development and EMI boxes only** (removed from VMs and every other profile on each pull):
+
+```
+%sentry ALL=(root) /usr/local/sbin/it-reboot "", \
+                /usr/local/sbin/it-reboot --now, \
+                /usr/local/sbin/it-reboot --force, \
+                /usr/local/sbin/it-reboot cancel, \
+                /usr/local/sbin/it-reboot status, \
+                /usr/local/sbin/it-reboot --help
+```
+
+**Why.** Engineers on a shared workstation otherwise need an admin for a restart, because an RDP session is not a "local" session to polkit, so the desktop's Restart asks for an admin password.
+
+**Why this way, not a polkit rule opening the desktop's Restart button.** Attribution. A restart through logind is carried out by systemd, so the reboot audit rule (`-k reboot`) records that it happened, not who asked. Through `it-reboot` the request is in `sudo.log` with the person's name, and the script logs the required reason to `auth.log` (`journalctl -t it-reboot`). It also refuses while a baseline pull or apt is running and names anyone else logged in.
+
+**Why it is narrow.** Six exact argv forms with `""` first (a bare command name in sudoers allows any arguments: trap 12ad). No form takes a time, a target or a message from the caller; the reason is read interactively and stripped of control characters. Not `NOPASSWD`. It cannot cancel a restart an admin scheduled. Ctrl-Alt-Del stays disabled.
+
 ### Getting evidence off the box: how the SMB offloads actually work
 
 > **BLOCKER on a FIPS box: NTLM cannot authenticate an SMB mount at all.**

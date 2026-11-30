@@ -117,6 +117,58 @@
   loop_control:
     label: "{{ item.link }}"
 
+# it-reboot: a real file in /usr/local/sbin like the public scripts above, but
+# placed only on bare-metal development / EMI boxes. `systemd-detect-virt --vm`
+# exits 0 inside a VM.
+- name: "IT-SCRIPTS | Is this a virtual machine? (it-reboot is bare metal only)"
+  ansible.builtin.command: systemd-detect-virt --vm
+  register: _it_reboot_virt
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: "IT-SCRIPTS | Decide whether it-reboot belongs here"
+  ansible.builtin.set_fact:
+    _it_reboot_on: "{{ (it_reboot_enabled | bool) and (_it_reboot_virt.rc | default(1)) != 0 }}"
+
+- name: "IT-SCRIPTS | it-reboot"
+  ansible.builtin.copy:
+    src: reboot.sh
+    dest: /usr/local/sbin/it-reboot
+    owner: root
+    group: root
+    mode: "0755"
+  when: _it_reboot_on
+
+# Each form exactly, `""` first -- a bare command name in sudoers permits ANY
+# arguments (reference.md trap 12ad). Not NOPASSWD: a restart ends other
+# people's sessions, and belongs in sudo.log with a name against it.
+- name: "IT-SCRIPTS | Let {{ it_reboot_group }} restart the box (it-reboot)"
+  ansible.builtin.copy:
+    dest: /etc/sudoers.d/60-{{ it_reboot_group }}-reboot
+    owner: root
+    group: root
+    mode: "0440"
+    content: |
+      ## Managed by ansible (it_scripts) -- do not edit by hand.
+      %{{ it_reboot_group }} ALL=(root) /usr/local/sbin/it-reboot "", \
+                      /usr/local/sbin/it-reboot --now, \
+                      /usr/local/sbin/it-reboot --force, \
+                      /usr/local/sbin/it-reboot cancel, \
+                      /usr/local/sbin/it-reboot status, \
+                      /usr/local/sbin/it-reboot --help
+    validate: "visudo -cf %s"      # a malformed drop-in costs EVERYONE sudo
+  when: _it_reboot_on
+
+- name: "IT-SCRIPTS | Remove it-reboot and its grant (not wanted on this box)"
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /usr/local/sbin/it-reboot
+    - /etc/sudoers.d/60-{{ it_reboot_group }}-reboot
+  when: not _it_reboot_on
+
 # The same script used to be installed into /opt/it/scripts and symlinked. Leave
 # no second, stale copy behind: it would be the one `it-help` describes and the
 # one a future edit forgets.
