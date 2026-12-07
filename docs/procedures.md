@@ -2963,32 +2963,53 @@ It also moves the **CAC/PIV POA&M** materially closer: smart-card auth against A
 
 ### Move existing users to their domain accounts (`it-domain migrate`)
 
-A join adds domain logins; it does not touch local accounts. `jdoe@corp.example.mil` is a **different** account from local `jdoe`: another UID, an empty home, none of the local groups. `migrate` makes the domain login *be* the person's existing account on this box.
+A join adds domain logins; it does not touch local accounts. The domain account is a **different** account from local `jdoe`: another UID, an empty home, none of the local groups. `migrate` makes the domain login *be* the person's existing account on this box.
+
+**Choose the name format first.** realmd's default is full names (`jdoe@corp.example.mil`). For short names (`x212345678`), join with `--short-names`, or run `sudo it-domain names short` on a joined box **before** migrating anyone. It is remembered in `/etc/stig-build/domain.conf` and re-applied at every join, because realm writes a fresh `sssd.conf`. An **all-digit** short name cannot work: `getent` reads it as a UID and systemd rejects it as a user name. `migrate` refuses those; use full names for such accounts.
 
 ```bash
-sudo it-domain migrate --dry-run jdoe=jdoe@corp.example.mil asmith=asmith@corp.example.mil   # changes nothing
-sudo it-domain migrate --yes     jdoe=jdoe@corp.example.mil asmith=asmith@corp.example.mil
-sudo it-domain migrations                      # who has been moved on this box
+sudo it-domain migrate --dry-run jdoe=x212345678 asmith=x298765432   # changes nothing
+sudo it-domain migrate --yes     jdoe=x212345678 asmith=x298765432
+sudo it-domain migrations                      # who has been moved, and whether SSSD still knows
 sudo it-domain unmigrate --yes jdoe            # put the local account back exactly
+sudo it-domain reapply                         # re-add overrides SSSD lost
 ```
+
+The right-hand side is the domain user as this box names it: `x212345678` with short names, `x212345678@corp.example.mil` with full names. Never an email address or a UPN with another suffix.
 
 For each person:
 
-1. **Checks first, changes nothing until all checks pass:** the local account is a person (UID 1000-65533, a login shell); the domain user resolves, fully qualified; no other domain user already holds that UID; **neither account has a running process**. Log people out first, and stop a lingering code-server.
+1. **Checks first, changes nothing until all checks pass:** the local account is a person (UID 1000-65533, a login shell); the domain user resolves (looked up in SSSD only, so a same-named local account cannot answer for it); no other domain user already holds that UID; **neither account has a running process**. Log people out first, and stop a lingering code-server.
 2. An `sss_override` gives the domain user the **local UID, GID, home and shell**. Every file the person owns is already theirs, so nothing is copied or chown'd.
 3. sssd is restarted **once per batch** and each override is checked.
-4. The domain user is added to the same local groups (`sentry`, `dialout`, `docker`, `sudo`, ...).
-5. The local passwd **entry** is removed. The home, files and private group stay (the group is recreated at the same GID). With both entries present, the local name would win every UID lookup and sudo would refuse the person.
-6. Crontab, linger and the AccountsService entry move to the new name. `local_users_migrated` in `/opt/it/site.yml` stops the pull recreating anyone `local_accounts` manages.
+4. The local passwd **entry** is removed. The home and files stay, and the private group is recreated at the same GID. With both entries present, the local name would win every UID lookup and sudo would refuse the person.
+5. The domain user joins the same local groups (`sentry`, `dialout`, `docker`, `sudo`, ...). This comes after step 4 because `userdel` strips a name from every group, which would undo a same-named domain user's memberships.
+6. Crontab, linger and the AccountsService entry move to the new name.
 
-Everything needed to put the account back (passwd and shadow lines, groups) is in `/etc/stig-build/domain-migrations/<user>.rec`, root-only, and the overrides are exported beside it (`sss-overrides.export`). `unmigrate` restores the UID, password hash, password aging and groups. Every step is logged to `/var/log/it-domain.log` and `auth.log` (`journalctl -t it-domain`).
+Everything needed to put the account back (passwd and shadow lines, groups) is in `/etc/stig-build/domain-migrations/<user>.rec`, root-only. The pull reads these records and never recreates a migrated account; a baseline reload (`it-pull load`) does not touch them. `unmigrate` restores the UID, password hash, password aging and groups. Every step is logged to `/var/log/it-domain.log` and `auth.log` (`journalctl -t it-domain`).
+
+> **The overrides live in SSSD's cache** (`/var/lib/sss/db`). Deleting it (a common SSSD fix) or leaving and re-joining drops them, and every migrated person would come back with a new UID that owns none of their files. Three things cover that:
+> - sssd pulls in `it-domain-reapply.service` every time it starts, which re-adds anything missing and restarts sssd once. It never does that twice within 10 minutes, so it cannot loop.
+> - `it-domain join` re-applies after a re-join.
+> - `it-domain migrations` (and `status`) flag a missing override.
+>
+> `it-domain leave` warns when migrations exist: after leaving, those people cannot log in, and their local accounts are **not** restored unless you run `unmigrate` first.
 
 **Not carried over:** the GNOME keyring is locked with the old local password (they are asked for it once), and the my-ide / code-server port ledger is keyed by user name.
 
 **Overrides are per box.** Run `migrate` on every box the person uses; the ADM-Toolkit does that from its user mapping.
 
-**From the ADM-Toolkit**, with no terminal: `--yes` is required, a batch is one SSH session, and each account prints one line:
-`RESULT<TAB>migrate<TAB>local<TAB>domain<TAB>outcome<TAB>detail`, where outcome is `migrated`, `would-migrate`, `already`, `skipped` or `failed`. Exit status is 0 (nothing failed or skipped), 1 (something failed) or 3 (only skips).
+**From the ADM-Toolkit**, with no terminal: `--yes` is required, and a batch is one SSH session. Each account prints exactly six tab-separated fields (tabs and line breaks inside a field are replaced with spaces):
+`RESULT<TAB>op<TAB>local<TAB>domain<TAB>outcome<TAB>detail`
+
+| outcome | meaning |
+|---|---|
+| `migrated`, `unmigrated`, `reapplied`, `would-migrate`, `already`, `ok` | done, or nothing to do |
+| `absent` | that local account is not on this box: normal when sending a fleet-wide list |
+| `skipped` | try again later: someone is logged in, or a process is running |
+| `failed` | needs a person: unknown domain user, bad or all-digit name, UID clash, a tool refused |
+
+Exit status: `1` if anything failed, else `3` if anything was skipped, else `0`.
 
 ## 4.4a Mount a Windows / SMB file share
 

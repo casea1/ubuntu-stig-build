@@ -389,6 +389,7 @@ two-copy workflow above.
 - **Attribution.** Each migration and reversal is logged with the admin who ran it (`journalctl -t it-domain`, `/var/log/it-domain.log`, and sudo's own record). From then on, audit records for that UID resolve to the domain name.
 - **Reversible.** The removed passwd and shadow lines are kept root-only in `/etc/stig-build/domain-migrations/<user>.rec`, so `it-domain unmigrate` can restore them. The shadow line includes the old password hash: treat that folder like `/etc/shadow`, and delete a record once the migration is confirmed and no rollback is wanted.
 - **No access is widened.** The domain account is added only to the groups the local account already had.
+- **Survives SSSD maintenance.** The overrides are in SSSD's cache. A wiped cache or a re-join would hand each migrated person a new UID with no access to their own files. `it-domain-reapply.service` restores them from the records whenever sssd starts, and `it-domain migrations` shows any that are missing.
 
 ### Getting evidence off the box: how the SMB offloads actually work
 

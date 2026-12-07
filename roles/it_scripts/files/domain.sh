@@ -16,15 +16,18 @@
 #   it-domain                    status: joined? sssd healthy? can it resolve a user?
 #   it-domain preflight DOMAIN   every check, changing nothing
 #   it-domain stage              download the join packages for an OFFLINE join
-#   it-domain join DOMAIN        preflight, back up PAM, join, verify
+#   it-domain join [--short-names] DOMAIN   preflight, back up PAM, join, verify
+#                                (--short-names: `user`, not `user@domain`; remembered)
+#   it-domain names [short|full] how domain user names are written on this box
 #   it-domain test USER          look a domain user up and show what PAM would do
 #   it-domain leave              unjoin, and restore the PAM backup
 #   it-domain pam-restore        put the pre-join PAM stack back (recovery)
-#   it-domain migrate [--yes] [--dry-run] LOCAL=user@domain ...
+#   it-domain migrate [--yes] [--dry-run] LOCAL=DOMAIN-USER ...
 #                                each person keeps their UID, home and files and
 #                                signs in with the domain account (sss_override)
 #   it-domain unmigrate [--yes] LOCAL ...   put the local account(s) back
-#   it-domain migrations         who has been migrated on this box
+#   it-domain migrations         who has been migrated, and whether SSSD still knows
+#   it-domain reapply            re-add overrides SSSD lost (a cleared cache, a re-join)
 set -uo pipefail
 
 BACKUP_DIR=/opt/it/domain-backup
@@ -196,8 +199,17 @@ cmd_pam_restore() {
 }
 
 cmd_join() {
-  local dom="${1:-}" admin="${2:-}"
-  [ -n "$dom" ] || die "usage: it-domain join <domain.example.mil> [admin-user]"
+  local dom="" admin="" a
+  for a in "$@"; do
+    case "$a" in
+      --short-names|--full-names)
+        install -d -m 0700 "$(dirname "$DOMAIN_CONF")"
+        printf 'names=%s\n' "${a#--}" | sed 's/-names//' > "$DOMAIN_CONF" ;;
+      -*) die "unknown option $a" ;;
+      *) if [ -z "$dom" ]; then dom="$a"; else admin="$a"; fi ;;
+    esac
+  done
+  [ -n "$dom" ] || die "usage: it-domain join [--short-names|--full-names] <domain.example.mil> [admin-user]"
 
   cmd_preflight "$dom" || {
     printf '\n  %sPre-flight found blockers.%s\n' "$YEL" "$R"
@@ -224,6 +236,12 @@ cmd_join() {
   if realm join --user="$admin" "$dom"; then
     ok "joined $dom"
     logline "joined $dom as $admin"
+    # realm writes a fresh sssd.conf, so the name format is applied every join.
+    if [ "$(name_mode)" = short ]; then
+      apply_name_mode short && sssd_reload && ok "domain users use short names (user, not user@$dom)"
+    fi
+    # A re-join starts SSSD's cache empty: put back anyone migrated before.
+    [ -n "$(done_recs)" ] && { head2 "Re-applying earlier migrations"; cmd_reapply; }
   else
     bad "realm join FAILED -- nothing else was changed. The PAM backup is in $BACKUP_DIR."
     logline "join $dom FAILED"
@@ -273,6 +291,8 @@ cmd_status() {
   else
     say "  ${DIM}sssd not installed (installed at join time)${R}"
   fi
+  say "  ${DIM}domain user names: $(name_mode)${R}"
+  if [ -n "$(done_recs)" ]; then cmd_migrations; fi
   head2 "Kerberos"
   klist 2>/dev/null | sed 's/^/  /' || say "  ${DIM}no ticket cache for this user${R}"
   head2 "Clock"
@@ -284,6 +304,13 @@ cmd_status() {
 cmd_leave() {
   local r; r=$(joined_realm)
   [ -n "$r" ] || die "not joined to any domain"
+  local nmig; nmig=$(done_recs | wc -l)
+  if [ "$nmig" -gt 0 ]; then
+    warn "$nmig person(s) were migrated to domain accounts on this box (it-domain migrations)."
+    say  "         After leaving they CANNOT log in, and their local accounts are NOT restored."
+    say  "         To give them local logins back first:  sudo it-domain unmigrate --yes <names>"
+    say  "         If you are re-joining instead, the overrides are re-applied by it-domain join."
+  fi
   printf '  Leave %s? Local accounts are unaffected. [y/N] ' "$r"; read -r a
   case "$a" in [Yy]*) ;; *) die "aborted" ;; esac
   realm leave "$r" && ok "left $r" || bad "realm leave failed"
@@ -293,68 +320,74 @@ cmd_leave() {
 }
 
 # ---------------------------------------------------------------------------
-# migrate / unmigrate -- a local account's person becomes their domain account,
-# keeping the local UID, GID and home through an sss_override. Nothing is
-# chown'd or copied: every file the person owns is already owned by that UID.
+# migrate / unmigrate / reapply -- a local account's person becomes their domain
+# account, keeping the local UID, GID and home through an sss_override. Nothing
+# is chown'd or copied: every file the person owns is already owned by that UID.
 #
 # The local passwd ENTRY is removed (userdel without -r; the private group is
-# recreated at the same GID), not merely locked. With both present, `files` answers getpwuid()
-# first, so sudo, id and logind would see the locked local name and sudo would
-# refuse the person. Everything needed to recreate it exactly -- the passwd and
-# shadow lines and the local groups -- is kept in $MIG_DIR/<local>.rec, and
-# `unmigrate` puts it back. local_users_migrated in site.yml stops the pull
-# recreating an account local_accounts manages.
+# recreated at the same GID), not merely locked. With both present, `files`
+# answers getpwuid() first, so sudo, id and logind would see the local name and
+# sudo would refuse the person. Everything needed to recreate it exactly -- the
+# passwd and shadow lines and the local groups -- is kept in $MIG_DIR/<local>.rec,
+# which is also what tells local_accounts not to recreate the account, and what
+# `reapply` restores the overrides from.
+#
+# THE OVERRIDES LIVE IN SSSD'S CACHE (/var/lib/sss/db). Deleting it -- a common
+# SSSD fix -- or leaving and re-joining drops them, and every migrated person
+# would come back with a new UID that owns none of their files. So: sssd pulls in
+# it-domain-reapply.service every time it starts, which re-adds whatever is
+# missing from the records and restarts sssd once (never twice in 10 minutes).
 #
 # Built for the ADM-Toolkit: no terminal needed with --yes, a whole batch in one
 # session (one SSH connection per box), sssd restarted ONCE per batch (never per
-# account), and one tab-separated line per account:
+# account), and one line per account, exactly six tab-separated fields (tabs and
+# line breaks inside a field are replaced with spaces):
 #   RESULT <op> <local> <domain> <outcome> <detail>
-# outcome: migrated | would-migrate | already | skipped | failed | unmigrated
-# Exit: 0 nothing failed or skipped, 1 something failed, 3 only skips.
+# outcome:
+#   migrated | unmigrated | reapplied | would-migrate | already | ok -- done, or nothing to do
+#   absent  -- that local account is not on this box (normal for a fleet-wide list)
+#   skipped -- try again later (someone is logged in, a process is running)
+#   failed  -- needs a person (unknown domain user, bad name, UID clash, tool refused)
+# Exit: 1 if anything failed, else 3 if anything was skipped, else 0.
 # ---------------------------------------------------------------------------
 MIG_DIR="${IT_DOMAIN_MIG_DIR:-/etc/stig-build/domain-migrations}"
-SITE_YML="${IT_DOMAIN_SITE_YML:-/opt/it/site.yml}"
+DOMAIN_CONF="${IT_DOMAIN_CONF:-/etc/stig-build/domain.conf}"
+SSSD_CONF="${IT_DOMAIN_SSSD_CONF:-/etc/sssd/sssd.conf}"
 CRON_DIR="${IT_DOMAIN_CRON_DIR:-/var/spool/cron/crontabs}"
 LINGER_DIR="${IT_DOMAIN_LINGER_DIR:-/var/lib/systemd/linger}"
 AS_DIR="${IT_DOMAIN_AS_DIR:-/var/lib/AccountsService/users}"
+REAPPLY_UNIT=/etc/systemd/system/it-domain-reapply.service
+REAPPLY_DROPIN=/etc/systemd/system/sssd.service.d/it-domain-reapply.conf
+REAPPLY_STAMP=/run/it-domain-reapply.stamp
 LOCAL_RE='^[a-z_][a-z0-9_.-]*$'
-DOM_RE='^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+$'
+DOM_RE='^[A-Za-z0-9._-]+(@[A-Za-z0-9.-]+)?$'
 N_FAIL=0; N_SKIP=0
 
+clean() { printf '%s' "$1" | tr '\t\r\n' '   '; }
 result() {   # op local domain outcome detail
-  printf 'RESULT\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5"
+  printf 'RESULT\t%s\t%s\t%s\t%s\t%s\n' "$(clean "$1")" "$(clean "$2")" "$(clean "$3")" "$(clean "$4")" "$(clean "$5")"
   logline "$1 $2 -> $3: $4${5:+ ($5)}"
-  logger -p auth.notice -t it-domain -- "op=$1 local=$2 domain=$3 outcome=$4 by=${SUDO_USER:-root}${5:+ detail=\"$5\"}" 2>/dev/null || true
+  logger -p auth.notice -t it-domain -- "op=$1 local=$2 domain=$3 outcome=$4 by=${SUDO_USER:-root}${5:+ detail=\"$(clean "$5")\"}" 2>/dev/null || true
   case "$4" in failed) N_FAIL=$((N_FAIL+1)) ;; skipped) N_SKIP=$((N_SKIP+1)) ;; esac
 }
 mig_exit() { [ "$N_FAIL" -gt 0 ] && return 1; [ "$N_SKIP" -gt 0 ] && return 3; return 0; }
 
 local_pw()   { getent -s files passwd "$1"; }
-running()    { pgrep -u "$1" >/dev/null 2>&1; }       # by UID
+dom_pw()     { getent -s sss passwd "$1"; }               # the DOMAIN entry, never a same-named local one
+running()    { pgrep -u "$1" >/dev/null 2>&1; }          # by UID
 groups_of()  { getent -s files group | awk -F: -v u="$1" '{n=split($4,m,","); for(i=1;i<=n;i++) if (m[i]==u) {print $1; break}}' | paste -sd, -; }
 field()      { sed -n "s/^$2=//p" "$1" | head -1; }
 rec_of()     { printf '%s/%s.rec' "${MIG_DIR:?}" "$1"; }
+done_recs()  { local r; for r in "${MIG_DIR:?}"/*.rec; do [ -e "$r" ] && grep -qx 'state=done' "$r" && printf '%s\n' "$r"; done; }
 sssd_reload(){ systemctl restart sssd >/dev/null 2>&1; sss_cache -E >/dev/null 2>&1 || true; sleep 2; }
-
-# The names the pull must not recreate: local_users_migrated: ["a", "b"]
-site_migrated() {
-  sed -n 's/^local_users_migrated:[[:space:]]*\[\(.*\)\][[:space:]]*$/\1/p' "$SITE_YML" 2>/dev/null \
-    | tr ',' '\n' | tr -d ' "'"'" | grep -v '^$'
-}
-site_migrated_set() {   # the full list, one name per line, on stdin
-  local list tmp
-  list=$(grep -v '^$' | sort -u | sed 's/.*/"&"/' | paste -sd, - | sed 's/,/, /g')
-  [ -e "$SITE_YML" ] || { install -d -m 2770 "$(dirname "$SITE_YML")"; : > "$SITE_YML"; }
-  tmp=$(mktemp) || return 1
-  grep -v -e '^local_users_migrated:' -e '^# it-domain migrate:' "$SITE_YML" > "$tmp"
-  [ -n "$list" ] && printf '# it-domain migrate: these people sign in with their domain account now; local_accounts must not recreate them.\nlocal_users_migrated: [%s]\n' "$list" >> "$tmp"
-  cat "$tmp" > "$SITE_YML"      # cat keeps the file's owner and mode
-  rm -f -- "${tmp:?}"
-}
+name_mode()  { field "$DOMAIN_CONF" names 2>/dev/null | grep -x short || echo full; }
+# sss_override wants an unambiguous name; user@realm is accepted in either name mode.
+ov_name()    { case "$1" in *@*) printf '%s' "$1" ;; *) printf '%s@%s' "$1" "$(joined_realm | tr '[:upper:]' '[:lower:]')" ;; esac; }
 
 # Per-user state that is keyed by NAME, moved from one name to the other.
 move_named() {   # from to
   local d
+  [ "$1" = "$2" ] && return 0
   for d in "$CRON_DIR" "$LINGER_DIR" "$AS_DIR"; do
     [ -e "$d/$1" ] && [ ! -e "$d/$2" ] && mv "$d/$1" "$d/$2"
   done
@@ -368,16 +401,72 @@ confirm_or_yes() {   # yes-flag, prompt
   case "$a" in [Yy]*) return 0 ;; *) die "aborted -- nothing changed" ;; esac
 }
 
+reapply_hook() {   # on | off
+  if [ "$1" = on ]; then
+    [ -e "$REAPPLY_UNIT" ] && [ -e "$REAPPLY_DROPIN" ] && return 0
+    install -d -m 0755 "$(dirname "$REAPPLY_DROPIN")"
+    printf '%s\n' '# Written by it-domain migrate -- do not edit by hand.' '[Unit]' \
+      'Description=Re-add it-domain migration overrides SSSD has lost' 'After=sssd.service' '' \
+      '[Service]' 'Type=oneshot' 'ExecStart=/usr/local/sbin/it-domain reapply --from-sssd' 'TimeoutStartSec=180' > "$REAPPLY_UNIT"
+    printf '%s\n' '# Written by it-domain migrate -- do not edit by hand.' '[Unit]' 'Wants=it-domain-reapply.service' > "$REAPPLY_DROPIN"
+  else
+    [ -n "$(done_recs)" ] && return 0
+    rm -f -- "${REAPPLY_UNIT:?}" "${REAPPLY_DROPIN:?}"
+  fi
+  systemctl daemon-reload >/dev/null 2>&1 || true
+}
+
+# Name format for domain users. Full (user@domain) is realmd's default; short
+# (user) has to be set after every join, so it is remembered in $DOMAIN_CONF.
+sssd_set() {   # key value -- in every [domain/...] section
+  local tmp
+  [ -r "$SSSD_CONF" ] || return 1
+  tmp=$(mktemp) || return 1
+  awk -v k="$1" -v v="$2" '
+    function flush() { if (indom && !seen) print k " = " v }
+    /^\[/ { flush(); indom = ($0 ~ /^\[domain\//); seen = 0; print; next }
+    indom && $0 ~ "^[[:space:]]*" k "[[:space:]]*=" { print k " = " v; seen = 1; next }
+    { print }
+    END { flush() }' "$SSSD_CONF" > "$tmp" && cat "$tmp" > "$SSSD_CONF"
+  rm -f -- "${tmp:?}"
+}
+apply_name_mode() {   # short | full
+  if [ "$1" = short ]; then
+    sssd_set use_fully_qualified_names False && sssd_set fallback_homedir /home/%u
+  else
+    sssd_set use_fully_qualified_names True && sssd_set fallback_homedir /home/%u@%d
+  fi
+}
+cmd_names() {
+  local want="${1:-}"
+  case "$want" in
+    "") say "Domain user names on this box: $(name_mode)"; return 0 ;;
+    short|full) ;;
+    *) die "usage: it-domain names [short|full]" ;;
+  esac
+  [ -n "$(done_recs)" ] && die "$(done_recs | wc -l) migrated account(s) depend on the current name format -- unmigrate them first"
+  install -d -m 0700 "$(dirname "$DOMAIN_CONF")"
+  printf 'names=%s\n' "$want" > "$DOMAIN_CONF"
+  if [ -n "$(joined_realm)" ]; then
+    apply_name_mode "$want" || die "could not edit $SSSD_CONF"
+    sssd_reload
+    ok "domain users now use $want names"
+  else
+    ok "recorded: $want names -- applied at the next it-domain join"
+  fi
+  logline "names $want"
+}
+
 cmd_migrate() {
   local yes=0 dry=0 a pairs=()
   for a in "$@"; do
     case "$a" in
       --yes|-y) yes=1 ;; --dry-run|-n) dry=1 ;;
       *=*) pairs+=("$a") ;;
-      *) die "not LOCAL=user@domain: $a" ;;
+      *) die "not LOCAL=DOMAIN-USER: $a" ;;
     esac
   done
-  [ "${#pairs[@]}" -gt 0 ] || die "usage: it-domain migrate [--yes] [--dry-run] LOCAL=user@domain ..."
+  [ "${#pairs[@]}" -gt 0 ] || die "usage: it-domain migrate [--yes] [--dry-run] LOCAL=DOMAIN-USER ..."
   [ -n "$(joined_realm)" ] || die "not joined to a domain -- run it-domain join first"
   grep -qE '^passwd:.*[[:space:]]sss([[:space:]]|$)' /etc/nsswitch.conf || die "/etc/nsswitch.conf has no 'sss' for passwd -- the join did not finish"
   command -v sss_override >/dev/null 2>&1 || die "sss_override is missing (package sssd-tools)"
@@ -391,16 +480,24 @@ cmd_migrate() {
     if ! [[ $l =~ $LOCAL_RE ]] || ! [[ $d =~ $DOM_RE ]]; then result migrate "$l" "$d" failed "not a valid user name"; continue; fi
     rec=$(rec_of "$l")
     if [ -e "$rec" ]; then result migrate "$l" "$d" already "migrated to $(field "$rec" domain) on $(field "$rec" date)"; continue; fi
-    pw=$(local_pw "$l") || { result migrate "$l" "$d" skipped "no local account named $l"; continue; }
+    pw=$(local_pw "$l") || { result migrate "$l" "$d" absent "no local account named $l on this box"; continue; }
     IFS=: read -r _ _ uid gid _ home shell <<<"$pw"
-    if [ "$uid" -lt 1000 ] || [ "$uid" -gt 65533 ]; then result migrate "$l" "$d" skipped "UID $uid is not a person's account"; continue; fi
-    case "$shell" in */nologin|*/false) result migrate "$l" "$d" skipped "no login shell ($shell)"; continue ;; esac
-    dpw=$(getent passwd "$d") || { result migrate "$l" "$d" skipped "domain user not found -- check the name: it-domain test $d"; continue; }
+    if [ "$uid" -lt 1000 ] || [ "$uid" -gt 65533 ]; then result migrate "$l" "$d" failed "UID $uid is not a person's account"; continue; fi
+    case "$shell" in */nologin|*/false) result migrate "$l" "$d" failed "no login shell ($shell) -- a service account"; continue ;; esac
+    # An all-digit short name cannot work: getent (and every getpwnam caller
+    # that tries the UID first) reads it as a UID, and systemd rejects it as a
+    # user name. Full names (680005236@domain) are fine.
+    case "$d" in *@*) ;; *[!0-9]*) ;; *)
+      result migrate "$l" "$d" failed "an all-digit short name breaks lookups and systemd logins -- use full names (it-domain names full)"; continue ;;
+    esac
+    dpw=$(dom_pw "$d") || { result migrate "$l" "$d" failed "domain user not found -- check the name: it-domain test $d"; continue; }
     dcanon=${dpw%%:*}; duid=$(cut -d: -f3 <<<"$dpw")
-    case "$dcanon" in *@*) ;; *) result migrate "$l" "$d" skipped "$d resolves to '$dcanon' -- keep use_fully_qualified_names on"; continue ;; esac
+    case "$dcanon" in *@*) ;; *[!0-9]*) ;; *)
+      result migrate "$l" "$dcanon" failed "an all-digit short name breaks lookups and systemd logins -- use full names (it-domain names full)"; continue ;;
+    esac
     other=$(getent -s sss passwd "$uid" 2>/dev/null | cut -d: -f1)
-    if [ -n "$other" ] && [ "$other" != "$dcanon" ]; then result migrate "$l" "$dcanon" skipped "UID $uid already belongs to domain user $other"; continue; fi
-    case "$seen" in *" $l "*|*" $dcanon "*) result migrate "$l" "$dcanon" skipped "named twice in this batch"; continue ;; esac
+    if [ -n "$other" ] && [ "$other" != "$dcanon" ]; then result migrate "$l" "$dcanon" failed "UID $uid already belongs to domain user $other"; continue; fi
+    case "$seen" in *" $l "*|*" $dcanon "*) result migrate "$l" "$dcanon" failed "named twice in this batch"; continue ;; esac
     if running "$uid"; then result migrate "$l" "$dcanon" skipped "$l has running processes (logged in, or a lingering service) -- log them out first"; continue; fi
     if running "$duid"; then result migrate "$l" "$dcanon" skipped "$dcanon is logged in -- log them out first"; continue; fi
     seen="$seen$l $dcanon "
@@ -421,10 +518,10 @@ cmd_migrate() {
   for i in "${!L[@]}"; do
     l=${L[$i]}; rec=$(rec_of "$l"); sh=$(getent -s files shadow "$l")
     ( umask 077
-      printf 'local=%s\ndomain=%s\nuid=%s\ngid=%s\nhome=%s\nshell=%s\ngroups=%s\nstate=override\ndate=%s\nby=%s\npasswd=%s\nshadow=%s\n' \
-        "$l" "${D[$i]}" "${U[$i]}" "${G[$i]}" "${H[$i]}" "${S[$i]}" "$(groups_of "$l")" "$(date -Is)" "${SUDO_USER:-root}" \
-        "$(local_pw "$l")" "$sh" > "$rec" )
-    if sss_override user-add "${D[$i]}" -u "${U[$i]}" -g "${G[$i]}" -h "${H[$i]}" -s "${S[$i]}" >/dev/null 2>&1; then
+      printf 'local=%s\ndomain=%s\novname=%s\nuid=%s\ngid=%s\nhome=%s\nshell=%s\ngroups=%s\nstate=override\ndate=%s\nby=%s\npasswd=%s\nshadow=%s\n' \
+        "$l" "${D[$i]}" "$(ov_name "${D[$i]}")" "${U[$i]}" "${G[$i]}" "${H[$i]}" "${S[$i]}" "$(groups_of "$l")" \
+        "$(date -Is)" "${SUDO_USER:-root}" "$(local_pw "$l")" "$sh" > "$rec" )
+    if command sss_override user-add "$(ov_name "${D[$i]}")" -u "${U[$i]}" -g "${G[$i]}" -h "${H[$i]}" -s "${S[$i]}" >/dev/null 2>&1; then
       ok+=("$i")
     else
       rm -f -- "${rec:?}"; result migrate "$l" "${D[$i]}" failed "sss_override refused the override"
@@ -436,37 +533,79 @@ cmd_migrate() {
   sssd_reload
   local done_i=() again=0 got
   for i in "${ok[@]}"; do
-    got=$(getent passwd "${D[$i]}" | cut -d: -f3)
+    got=$(dom_pw "${D[$i]}" | cut -d: -f3)
     if [ "$got" = "${U[$i]}" ]; then done_i+=("$i"); else
-      command sss_override user-del "${D[$i]}" >/dev/null 2>&1; rec=$(rec_of "${L[$i]}"); rm -f -- "${rec:?}"; again=1
+      command sss_override user-del "$(ov_name "${D[$i]}")" >/dev/null 2>&1; rec=$(rec_of "${L[$i]}"); rm -f -- "${rec:?}"; again=1
       result migrate "${L[$i]}" "${D[$i]}" failed "after the override ${D[$i]} still resolves to UID ${got:-nothing} -- undone"
     fi
   done
 
-  # 4. groups, then the local entry goes; name-keyed state follows the person
+  # 4. the local entry goes FIRST (userdel also strips its name from every
+  # group, which would undo a same-named domain user's memberships), then the
+  # private group comes back, then the domain user joins the same groups.
   local g gs bad_g pg
   for i in "${done_i[@]}"; do
     l=${L[$i]}; d=${D[$i]}; rec=$(rec_of "$l"); gs=$(field "$rec" groups); bad_g=""
-    for g in ${gs//,/ }; do gpasswd -a "$d" "$g" >/dev/null 2>&1 || bad_g="$bad_g $g"; done
     pg=$(getent -s files group "${G[$i]}" | cut -d: -f1)
     if ! userdel "$l" >/dev/null 2>&1; then
-      for g in ${gs//,/ }; do gpasswd -d "$d" "$g" >/dev/null 2>&1; done
-      command sss_override user-del "$d" >/dev/null 2>&1; rm -f -- "${rec:?}"; again=1
+      command sss_override user-del "$(ov_name "$d")" >/dev/null 2>&1; rm -f -- "${rec:?}"; again=1
       result migrate "$l" "$d" failed "userdel refused (is $l logged in now?) -- undone"
       continue
     fi
     # noble's userdel has no -K and drops the private group with the user;
     # put it back at the same GID, which the override and every file use.
     if [ -n "$pg" ] && ! getent -s files group "${G[$i]}" >/dev/null; then
-      groupadd -g "${G[$i]}" "$pg" >/dev/null 2>&1 || bad_g="$bad_g (private group $pg not recreated)"
+      groupadd -g "${G[$i]}" "$pg" >/dev/null 2>&1 || bad_g="$bad_g (private group $pg)"
     fi
+    command sss_cache -E >/dev/null 2>&1 || true
+    for g in ${gs//,/ }; do gpasswd -a "$d" "$g" >/dev/null 2>&1 || bad_g="$bad_g $g"; done
     move_named "$l" "$d"
     sed -i 's/^state=.*/state=done/' "$rec"
-    { site_migrated; echo "$l"; } | site_migrated_set
     result migrate "$l" "$d" migrated "UID ${U[$i]} and home ${H[$i]} kept; groups: ${gs:-none}${bad_g:+; NOT added to:$bad_g}"
   done
   if [ "$again" -eq 1 ]; then sssd_reload; else sss_cache -E >/dev/null 2>&1; fi
+  [ "${#done_i[@]}" -gt 0 ] && reapply_hook on
   command sss_override user-export "${MIG_DIR:?}/sss-overrides.export" >/dev/null 2>&1 || warn "could not export the overrides to $MIG_DIR"
+  mig_exit
+}
+
+# Re-add every recorded override SSSD no longer has. Run by hand, and by
+# it-domain-reapply.service whenever sssd starts (--from-sssd: restart sssd
+# without waiting, and never twice inside 10 minutes -- no restart loop).
+cmd_reapply() {
+  local from_sssd=0 a r l d uid cur todo=()
+  for a in "$@"; do case "$a" in --from-sssd) from_sssd=1 ;; esac; done
+  [ -n "$(done_recs)" ] || return 0
+  [ -n "$(joined_realm)" ] || { [ "$from_sssd" -eq 1 ] || warn "not joined -- nothing to re-apply to"; return 0; }
+  while IFS= read -r r; do
+    l=$(field "$r" local); d=$(field "$r" domain); uid=$(field "$r" uid)
+    cur=$(dom_pw "$d" | cut -d: -f3)
+    if [ "$cur" = "$uid" ]; then [ "$from_sssd" -eq 1 ] || result reapply "$l" "$d" ok "UID $uid in place"; continue; fi
+    if [ -z "$cur" ]; then result reapply "$l" "$d" failed "domain user does not resolve -- is the domain reachable?"; continue; fi
+    command sss_override user-del "$(field "$r" ovname)" >/dev/null 2>&1
+    if command sss_override user-add "$(field "$r" ovname)" -u "$uid" -g "$(field "$r" gid)" -h "$(field "$r" home)" -s "$(field "$r" shell)" >/dev/null 2>&1; then
+      todo+=("$r")
+    else
+      result reapply "$l" "$d" failed "sss_override refused (resolves to UID $cur, should be $uid)"
+    fi
+  done < <(done_recs)
+  [ "${#todo[@]}" -gt 0 ] || { mig_exit; return; }
+  if [ "$from_sssd" -eq 1 ]; then
+    if [ -n "$(find "$REAPPLY_STAMP" -mmin -10 2>/dev/null)" ]; then
+      for r in "${todo[@]}"; do result reapply "$(field "$r" local)" "$(field "$r" domain)" failed "override re-added, but sssd was already restarted for this less than 10 minutes ago -- run: it-domain reapply"; done
+      mig_exit; return
+    fi
+    touch "$REAPPLY_STAMP"
+    systemctl --no-block restart sssd >/dev/null 2>&1
+    for r in "${todo[@]}"; do result reapply "$(field "$r" local)" "$(field "$r" domain)" reapplied "UID $(field "$r" uid) restored; sssd restarting"; done
+    mig_exit; return
+  fi
+  sssd_reload
+  for r in "${todo[@]}"; do
+    l=$(field "$r" local); d=$(field "$r" domain); uid=$(field "$r" uid)
+    if [ "$(dom_pw "$d" | cut -d: -f3)" = "$uid" ]; then result reapply "$l" "$d" reapplied "UID $uid restored"
+    else result reapply "$l" "$d" failed "still not UID $uid after the restart"; fi
+  done
   mig_exit
 }
 
@@ -478,7 +617,7 @@ cmd_unmigrate() {
   for l in "${names[@]}"; do
     [[ $l =~ $LOCAL_RE ]] || { result unmigrate "$l" "" failed "not a valid user name"; continue; }
     rec=$(rec_of "$l")
-    [ -r "$rec" ] || { result unmigrate "$l" "" skipped "no migration record for $l"; continue; }
+    [ -r "$rec" ] || { result unmigrate "$l" "" absent "no migration record for $l on this box"; continue; }
     if running "$(field "$rec" uid)"; then result unmigrate "$l" "$(field "$rec" domain)" skipped "UID $(field "$rec" uid) has running processes -- log them out first"; continue; fi
     todo+=("$l")
   done
@@ -489,7 +628,7 @@ cmd_unmigrate() {
   for l in "${todo[@]}"; do
     rec=$(rec_of "$l"); d=$(field "$rec" domain)
     for g in $(field "$rec" groups | tr ',' ' '); do gpasswd -d "$d" "$g" >/dev/null 2>&1; done
-    command sss_override user-del "$d" >/dev/null 2>&1
+    command sss_override user-del "$(field "$rec" ovname)" >/dev/null 2>&1
   done
   sssd_reload     # the UID must be free before useradd will take it
 
@@ -510,24 +649,28 @@ cmd_unmigrate() {
       [ -n "$(field "$rec" groups)" ] && usermod -a -G "$(field "$rec" groups)" "$l" >/dev/null 2>&1
       move_named "$d" "$l"
     fi
-    site_migrated | grep -vx "$l" | site_migrated_set
     mv "$rec" "$rec.undone-$(date +%Y%m%d-%H%M%S)"
     result unmigrate "$l" "$d" unmigrated "local account back with UID $uid"
   done
+  reapply_hook off
   command sss_override user-export "${MIG_DIR:?}/sss-overrides.export" >/dev/null 2>&1 || true
   mig_exit
 }
 
 cmd_migrations() {
-  local r n=0
-  head2 "Accounts migrated to the domain on $(hostname)"
+  local r n=0 bad=0 cur
+  head2 "Accounts migrated to the domain on $(hostname)  (names: $(name_mode))"
   for r in "${MIG_DIR:?}"/*.rec; do
     [ -e "$r" ] || continue
+    cur=$(dom_pw "$(field "$r" domain)" | cut -d: -f3)
     printf '  %-22s -> %-34s UID %-6s %s  %s\n' "$(field "$r" local)" "$(field "$r" domain)" \
-      "$(field "$r" uid)" "$(field "$r" date | cut -c1-10)" "$( [ "$(field "$r" state)" = "done" ] || echo '(INCOMPLETE)')"
+      "$(field "$r" uid)" "$(field "$r" date | cut -c1-10)" \
+      "$( if [ "$(field "$r" state)" != "done" ]; then echo '(INCOMPLETE)'; elif [ "$cur" != "$(field "$r" uid)" ]; then echo "(OVERRIDE MISSING: resolves to ${cur:-nothing})"; fi )"
+    [ "$(field "$r" state)" = "done" ] && [ "$cur" != "$(field "$r" uid)" ] && bad=$((bad+1))
     n=$((n+1))
   done
   [ "$n" -eq 0 ] && say "  ${DIM}none${R}"
+  [ "$bad" -gt 0 ] && { say ""; warn "$bad override(s) missing from SSSD -- run: sudo it-domain reapply"; }
   say ""
 }
 
@@ -535,13 +678,15 @@ case "${1:-status}" in
   ""|status)   cmd_status ;;
   preflight)   shift; cmd_preflight "${1:-}" ;;
   stage)       cmd_stage ;;
-  join)        shift; cmd_join "${1:-}" "${2:-}" ;;
+  join)        shift; cmd_join "$@" ;;
   test)        shift; cmd_test "${1:-}" ;;
   leave)       cmd_leave ;;
   pam-restore) cmd_pam_restore ;;
   migrate)     shift; cmd_migrate "$@"; exit $? ;;
   unmigrate)   shift; cmd_unmigrate "$@"; exit $? ;;
   migrations)  cmd_migrations ;;
+  reapply)     shift; cmd_reapply "$@"; exit $? ;;
+  names)       shift; cmd_names "${1:-}" ;;
   log)         shift; [ -r "$LOG" ] || die "no log at $LOG"; tail -n "${1:-40}" "$LOG" ;;
   -h|--help)   awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0" ;;
   *) die "unknown command: $1  (try --help)" ;;

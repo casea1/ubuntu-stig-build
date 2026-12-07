@@ -49,6 +49,20 @@
 #    password '!' + update_password:on_create => created locked, and a password
 #    an admin sets later with `passwd` is NOT clobbered on subsequent runs.
 # ---------------------------------------------------------------------------
+# People `it-domain migrate` moved to their domain account. Their records under
+# /etc/stig-build are the truth (a baseline reload never touches them): the UID
+# now belongs to the domain name, and a recreated local entry would take it back.
+- name: ACCOUNTS | People moved to their domain accounts (it-domain migrate)
+  ansible.builtin.shell: |
+    for r in /etc/stig-build/domain-migrations/*.rec; do
+      [ -e "$r" ] || continue
+      grep -qx 'state=done' "$r" && sed -n 's/^local=//p' "$r" | head -1
+    done
+    exit 0
+  register: _accounts_migrated
+  changed_when: false
+  check_mode: false
+
 - name: ACCOUNTS | Create local accounts (locked password; set per-machine at deploy)
   ansible.builtin.user:
     name: "{{ item.name }}"
@@ -68,12 +82,9 @@
     label: "{{ item.name }} (groups: {{ (item.groups | default([]) + (local_users_common_groups | default([]))) | unique | join(',') }})"
   # Skip the data-transfer (dta) accounts where USB transfer isn't used (AI
   # servers) -- they'd have no group/purpose there. Their only role group is dta.
-  # Never recreate someone `it-domain migrate` moved to their domain account
-  # (local_users_migrated, written to site.yml): their UID now belongs to the
-  # domain name, and a new local entry would take it back.
   when:
     - (local_usb_transfer_enabled | default(true) | bool) or ('dta' not in (item.groups | default([])))
-    - item.name not in (local_users_migrated | default([]))
+    - item.name not in (_accounts_migrated.stdout_lines | default([]))
 
 # The OS-install operator/admin account (dev_tools_user) is created by the Ubuntu
 # installer, not this playbook, so it's not in local_users. Add it (and any other
