@@ -11,6 +11,29 @@
 #   - touch PAM (no keyring hook, no group restriction) -- this profile's promise.
 #   - install GNOME. `gnome` is offered only where the VM already has it.
 
+# Every VM, RDP or not: a hand-run `apt install` must not restart xrdp-sesman
+# (needrestart does, when a library it uses was upgraded) -- that orphans every
+# live session. Same file as the 24.04 remote_desktop role.
+- name: "LEGACY | needrestart: config folder"
+  ansible.builtin.file:
+    path: /etc/needrestart/conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: "LEGACY | needrestart: never restart xrdp or accounts-daemon after apt"
+  ansible.builtin.copy:
+    dest: /etc/needrestart/conf.d/50-it-no-session-restart.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by ansible (legacy) -- do not edit by hand.
+      # Restarting these ends every RDP / GNOME session on the box.
+      $nrconf{override_rc}{qr(^xrdp)} = 0;
+      $nrconf{override_rc}{qr(^accounts-daemon)} = 0;
+
 - name: "LEGACY | RDP -- set up by this baseline before?"
   ansible.builtin.stat:
     path: /etc/stig-build/legacy-rdp

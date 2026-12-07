@@ -17,6 +17,33 @@
     cache_valid_time: 3600
   tags: [packages]
 
+# A hand-run `apt install` must not log everyone off. Ubuntu's needrestart
+# restarts services still using an upgraded library, and installing almost
+# anything (sssd, krb5, an openssl update) upgrades a library xrdp-sesman uses.
+# Restarting sesman orphans every live RDP session (CLAUDE.md) -- found on a
+# test domain join, 2026-12. accounts-daemon is here for the same reason:
+# GNOME tears down when it bounces. needrestart lists them instead; the next
+# reboot picks the new library up. Covers apt tasks in a pull too.
+- name: "XRDP | needrestart: config folder"
+  ansible.builtin.file:
+    path: /etc/needrestart/conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: "XRDP | needrestart: never restart xrdp or accounts-daemon after apt"
+  ansible.builtin.copy:
+    dest: /etc/needrestart/conf.d/50-it-no-session-restart.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by ansible (remote_desktop) -- do not edit by hand.
+      # Restarting these ends every RDP / GNOME session on the box.
+      $nrconf{override_rc}{qr(^xrdp)} = 0;
+      $nrconf{override_rc}{qr(^accounts-daemon)} = 0;
+
 # TLS: xrdp runs as the 'xrdp' user and must read the private key of the cert it
 # presents. On 24.04 the key lives in /etc/ssl/private (root:ssl-cert 0640), so
 # xrdp needs to be in ssl-cert. (Ubuntu's postinst does this too; we make it

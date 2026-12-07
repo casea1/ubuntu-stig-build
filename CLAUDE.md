@@ -243,7 +243,10 @@ Start with `README.md`, then `docs/`. Do not duplicate those here.
   used to do exactly this to a room full of people. The handler now defers while
   sessions are live and leaves `/run/xrdp-sesman-restart-pending`; sesman reaps
   orphans on start (`it-rdp sweep` as `ExecStartPre`); `it-rdp status/sweep/reset`
-  is the operator side. `DisconnectedTimeLimit` is **ignored** unless
+  is the operator side. **needrestart does it too**: after any `apt install` that
+  upgrades a library sesman uses, Ubuntu restarts it -- a hand-run install of the
+  AD join packages logged a test box off. `/etc/needrestart/conf.d/50-it-no-session-restart.conf`
+  (remote_desktop and legacy) exempts `xrdp*` and `accounts-daemon`. `DisconnectedTimeLimit` is **ignored** unless
   `KillDisconnected` is true -- the timeout alone does nothing, and it only ever
   reaches sessions sesman still knows about.
 
