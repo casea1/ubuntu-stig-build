@@ -382,6 +382,14 @@ two-copy workflow above.
 
 **Why it is narrow.** Six exact argv forms with `""` first (a bare command name in sudoers allows any arguments: trap 12ad). No form takes a time, a target or a message from the caller; the reason is read interactively and stripped of control characters. Not `NOPASSWD`. It cannot cancel a restart an admin scheduled. Ctrl-Alt-Del stays disabled.
 
+### Moving people from local to domain accounts (AC-2)
+
+`it-domain migrate` makes a person's domain login use their existing local UID, so their files stay theirs. Per box, the domain account gets an `sss_override` (UID, GID, home) and the local passwd entry is **removed**, not left locked beside it. Two names on one UID would make every UID lookup, including sudo's and the audit log's `ausearch -i`, answer with the local name.
+
+- **Attribution.** Each migration and reversal is logged with the admin who ran it (`journalctl -t it-domain`, `/var/log/it-domain.log`, and sudo's own record). From then on, audit records for that UID resolve to the domain name.
+- **Reversible.** The removed passwd and shadow lines are kept root-only in `/etc/stig-build/domain-migrations/<user>.rec`, so `it-domain unmigrate` can restore them. The shadow line includes the old password hash: treat that folder like `/etc/shadow`, and delete a record once the migration is confirmed and no rollback is wanted.
+- **No access is widened.** The domain account is added only to the groups the local account already had.
+
 ### Getting evidence off the box: how the SMB offloads actually work
 
 > **BLOCKER on a FIPS box: NTLM cannot authenticate an SMB mount at all.**

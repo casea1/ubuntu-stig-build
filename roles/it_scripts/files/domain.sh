@@ -20,6 +20,11 @@
 #   it-domain test USER          look a domain user up and show what PAM would do
 #   it-domain leave              unjoin, and restore the PAM backup
 #   it-domain pam-restore        put the pre-join PAM stack back (recovery)
+#   it-domain migrate [--yes] [--dry-run] LOCAL=user@domain ...
+#                                each person keeps their UID, home and files and
+#                                signs in with the domain account (sss_override)
+#   it-domain unmigrate [--yes] LOCAL ...   put the local account(s) back
+#   it-domain migrations         who has been migrated on this box
 set -uo pipefail
 
 BACKUP_DIR=/opt/it/domain-backup
@@ -63,8 +68,9 @@ cmd_preflight() {
   local fqdn; fqdn=$(hostname -f 2>/dev/null || hostname)
   case "$fqdn" in
     *.*) ok "FQDN is $fqdn" ;;
-    *)   warn "hostname '$fqdn' is not fully qualified. AD wants host.domain;"
-         say  "         set it in /etc/hostname + /etc/hosts before joining." ;;
+    *)   warn "hostname '$fqdn' is not fully qualified. AD wants host.domain."
+         say  "         Keep the hostname; add to /etc/hosts, full name FIRST:"
+         say  "           <this box's IP>  $(hostname).$dom  $(hostname)" ;;
   esac
 
   # --- DNS: the SRV records are what realmd actually discovers -------------
@@ -286,6 +292,245 @@ cmd_leave() {
   logline "left $r"
 }
 
+# ---------------------------------------------------------------------------
+# migrate / unmigrate -- a local account's person becomes their domain account,
+# keeping the local UID, GID and home through an sss_override. Nothing is
+# chown'd or copied: every file the person owns is already owned by that UID.
+#
+# The local passwd ENTRY is removed (userdel without -r; the private group is
+# recreated at the same GID), not merely locked. With both present, `files` answers getpwuid()
+# first, so sudo, id and logind would see the locked local name and sudo would
+# refuse the person. Everything needed to recreate it exactly -- the passwd and
+# shadow lines and the local groups -- is kept in $MIG_DIR/<local>.rec, and
+# `unmigrate` puts it back. local_users_migrated in site.yml stops the pull
+# recreating an account local_accounts manages.
+#
+# Built for the ADM-Toolkit: no terminal needed with --yes, a whole batch in one
+# session (one SSH connection per box), sssd restarted ONCE per batch (never per
+# account), and one tab-separated line per account:
+#   RESULT <op> <local> <domain> <outcome> <detail>
+# outcome: migrated | would-migrate | already | skipped | failed | unmigrated
+# Exit: 0 nothing failed or skipped, 1 something failed, 3 only skips.
+# ---------------------------------------------------------------------------
+MIG_DIR="${IT_DOMAIN_MIG_DIR:-/etc/stig-build/domain-migrations}"
+SITE_YML="${IT_DOMAIN_SITE_YML:-/opt/it/site.yml}"
+CRON_DIR="${IT_DOMAIN_CRON_DIR:-/var/spool/cron/crontabs}"
+LINGER_DIR="${IT_DOMAIN_LINGER_DIR:-/var/lib/systemd/linger}"
+AS_DIR="${IT_DOMAIN_AS_DIR:-/var/lib/AccountsService/users}"
+LOCAL_RE='^[a-z_][a-z0-9_.-]*$'
+DOM_RE='^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+$'
+N_FAIL=0; N_SKIP=0
+
+result() {   # op local domain outcome detail
+  printf 'RESULT\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5"
+  logline "$1 $2 -> $3: $4${5:+ ($5)}"
+  logger -p auth.notice -t it-domain -- "op=$1 local=$2 domain=$3 outcome=$4 by=${SUDO_USER:-root}${5:+ detail=\"$5\"}" 2>/dev/null || true
+  case "$4" in failed) N_FAIL=$((N_FAIL+1)) ;; skipped) N_SKIP=$((N_SKIP+1)) ;; esac
+}
+mig_exit() { [ "$N_FAIL" -gt 0 ] && return 1; [ "$N_SKIP" -gt 0 ] && return 3; return 0; }
+
+local_pw()   { getent -s files passwd "$1"; }
+running()    { pgrep -u "$1" >/dev/null 2>&1; }       # by UID
+groups_of()  { getent -s files group | awk -F: -v u="$1" '{n=split($4,m,","); for(i=1;i<=n;i++) if (m[i]==u) {print $1; break}}' | paste -sd, -; }
+field()      { sed -n "s/^$2=//p" "$1" | head -1; }
+rec_of()     { printf '%s/%s.rec' "${MIG_DIR:?}" "$1"; }
+sssd_reload(){ systemctl restart sssd >/dev/null 2>&1; sss_cache -E >/dev/null 2>&1 || true; sleep 2; }
+
+# The names the pull must not recreate: local_users_migrated: ["a", "b"]
+site_migrated() {
+  sed -n 's/^local_users_migrated:[[:space:]]*\[\(.*\)\][[:space:]]*$/\1/p' "$SITE_YML" 2>/dev/null \
+    | tr ',' '\n' | tr -d ' "'"'" | grep -v '^$'
+}
+site_migrated_set() {   # the full list, one name per line, on stdin
+  local list tmp
+  list=$(grep -v '^$' | sort -u | sed 's/.*/"&"/' | paste -sd, - | sed 's/,/, /g')
+  [ -e "$SITE_YML" ] || { install -d -m 2770 "$(dirname "$SITE_YML")"; : > "$SITE_YML"; }
+  tmp=$(mktemp) || return 1
+  grep -v -e '^local_users_migrated:' -e '^# it-domain migrate:' "$SITE_YML" > "$tmp"
+  [ -n "$list" ] && printf '# it-domain migrate: these people sign in with their domain account now; local_accounts must not recreate them.\nlocal_users_migrated: [%s]\n' "$list" >> "$tmp"
+  cat "$tmp" > "$SITE_YML"      # cat keeps the file's owner and mode
+  rm -f -- "${tmp:?}"
+}
+
+# Per-user state that is keyed by NAME, moved from one name to the other.
+move_named() {   # from to
+  local d
+  for d in "$CRON_DIR" "$LINGER_DIR" "$AS_DIR"; do
+    [ -e "$d/$1" ] && [ ! -e "$d/$2" ] && mv "$d/$1" "$d/$2"
+  done
+  return 0
+}
+
+confirm_or_yes() {   # yes-flag, prompt
+  [ "$1" -eq 1 ] && return 0
+  [ -t 0 ] || die "no terminal to confirm on -- add --yes"
+  printf '  %s [y/N] ' "$2"; local a; read -r a
+  case "$a" in [Yy]*) return 0 ;; *) die "aborted -- nothing changed" ;; esac
+}
+
+cmd_migrate() {
+  local yes=0 dry=0 a pairs=()
+  for a in "$@"; do
+    case "$a" in
+      --yes|-y) yes=1 ;; --dry-run|-n) dry=1 ;;
+      *=*) pairs+=("$a") ;;
+      *) die "not LOCAL=user@domain: $a" ;;
+    esac
+  done
+  [ "${#pairs[@]}" -gt 0 ] || die "usage: it-domain migrate [--yes] [--dry-run] LOCAL=user@domain ..."
+  [ -n "$(joined_realm)" ] || die "not joined to a domain -- run it-domain join first"
+  grep -qE '^passwd:.*[[:space:]]sss([[:space:]]|$)' /etc/nsswitch.conf || die "/etc/nsswitch.conf has no 'sss' for passwd -- the join did not finish"
+  command -v sss_override >/dev/null 2>&1 || die "sss_override is missing (package sssd-tools)"
+  install -d -m 0700 "${MIG_DIR:?}"
+
+  # 1. check everything before changing anything
+  local p l d pw dpw dcanon uid gid home shell duid other rec seen=" "
+  local L=() D=() U=() G=() H=() S=()
+  for p in "${pairs[@]}"; do
+    l="${p%%=*}"; d="${p#*=}"
+    if ! [[ $l =~ $LOCAL_RE ]] || ! [[ $d =~ $DOM_RE ]]; then result migrate "$l" "$d" failed "not a valid user name"; continue; fi
+    rec=$(rec_of "$l")
+    if [ -e "$rec" ]; then result migrate "$l" "$d" already "migrated to $(field "$rec" domain) on $(field "$rec" date)"; continue; fi
+    pw=$(local_pw "$l") || { result migrate "$l" "$d" skipped "no local account named $l"; continue; }
+    IFS=: read -r _ _ uid gid _ home shell <<<"$pw"
+    if [ "$uid" -lt 1000 ] || [ "$uid" -gt 65533 ]; then result migrate "$l" "$d" skipped "UID $uid is not a person's account"; continue; fi
+    case "$shell" in */nologin|*/false) result migrate "$l" "$d" skipped "no login shell ($shell)"; continue ;; esac
+    dpw=$(getent passwd "$d") || { result migrate "$l" "$d" skipped "domain user not found -- check the name: it-domain test $d"; continue; }
+    dcanon=${dpw%%:*}; duid=$(cut -d: -f3 <<<"$dpw")
+    case "$dcanon" in *@*) ;; *) result migrate "$l" "$d" skipped "$d resolves to '$dcanon' -- keep use_fully_qualified_names on"; continue ;; esac
+    other=$(getent -s sss passwd "$uid" 2>/dev/null | cut -d: -f1)
+    if [ -n "$other" ] && [ "$other" != "$dcanon" ]; then result migrate "$l" "$dcanon" skipped "UID $uid already belongs to domain user $other"; continue; fi
+    case "$seen" in *" $l "*|*" $dcanon "*) result migrate "$l" "$dcanon" skipped "named twice in this batch"; continue ;; esac
+    if running "$uid"; then result migrate "$l" "$dcanon" skipped "$l has running processes (logged in, or a lingering service) -- log them out first"; continue; fi
+    if running "$duid"; then result migrate "$l" "$dcanon" skipped "$dcanon is logged in -- log them out first"; continue; fi
+    seen="$seen$l $dcanon "
+    L+=("$l"); D+=("$dcanon"); U+=("$uid"); G+=("$gid"); H+=("$home"); S+=("$shell")
+  done
+  local n=${#L[@]} i
+  if [ "$n" -eq 0 ]; then mig_exit; return; fi
+  if [ "$dry" -eq 1 ]; then
+    for i in "${!L[@]}"; do
+      result migrate "${L[$i]}" "${D[$i]}" would-migrate "keeps UID ${U[$i]}, GID ${G[$i]}, home ${H[$i]}; groups: $(groups_of "${L[$i]}")"
+    done
+    mig_exit; return
+  fi
+  confirm_or_yes "$yes" "Migrate $n account(s)? Their local entries are removed (homes and files stay)."
+
+  # 2. record each account, then add its override
+  local ok=() sh
+  for i in "${!L[@]}"; do
+    l=${L[$i]}; rec=$(rec_of "$l"); sh=$(getent -s files shadow "$l")
+    ( umask 077
+      printf 'local=%s\ndomain=%s\nuid=%s\ngid=%s\nhome=%s\nshell=%s\ngroups=%s\nstate=override\ndate=%s\nby=%s\npasswd=%s\nshadow=%s\n' \
+        "$l" "${D[$i]}" "${U[$i]}" "${G[$i]}" "${H[$i]}" "${S[$i]}" "$(groups_of "$l")" "$(date -Is)" "${SUDO_USER:-root}" \
+        "$(local_pw "$l")" "$sh" > "$rec" )
+    if sss_override user-add "${D[$i]}" -u "${U[$i]}" -g "${G[$i]}" -h "${H[$i]}" -s "${S[$i]}" >/dev/null 2>&1; then
+      ok+=("$i")
+    else
+      rm -f -- "${rec:?}"; result migrate "$l" "${D[$i]}" failed "sss_override refused the override"
+    fi
+  done
+  [ "${#ok[@]}" -gt 0 ] || { mig_exit; return; }
+
+  # 3. ONE sssd restart for the batch, then prove each override took
+  sssd_reload
+  local done_i=() again=0 got
+  for i in "${ok[@]}"; do
+    got=$(getent passwd "${D[$i]}" | cut -d: -f3)
+    if [ "$got" = "${U[$i]}" ]; then done_i+=("$i"); else
+      command sss_override user-del "${D[$i]}" >/dev/null 2>&1; rec=$(rec_of "${L[$i]}"); rm -f -- "${rec:?}"; again=1
+      result migrate "${L[$i]}" "${D[$i]}" failed "after the override ${D[$i]} still resolves to UID ${got:-nothing} -- undone"
+    fi
+  done
+
+  # 4. groups, then the local entry goes; name-keyed state follows the person
+  local g gs bad_g pg
+  for i in "${done_i[@]}"; do
+    l=${L[$i]}; d=${D[$i]}; rec=$(rec_of "$l"); gs=$(field "$rec" groups); bad_g=""
+    for g in ${gs//,/ }; do gpasswd -a "$d" "$g" >/dev/null 2>&1 || bad_g="$bad_g $g"; done
+    pg=$(getent -s files group "${G[$i]}" | cut -d: -f1)
+    if ! userdel "$l" >/dev/null 2>&1; then
+      for g in ${gs//,/ }; do gpasswd -d "$d" "$g" >/dev/null 2>&1; done
+      command sss_override user-del "$d" >/dev/null 2>&1; rm -f -- "${rec:?}"; again=1
+      result migrate "$l" "$d" failed "userdel refused (is $l logged in now?) -- undone"
+      continue
+    fi
+    # noble's userdel has no -K and drops the private group with the user;
+    # put it back at the same GID, which the override and every file use.
+    if [ -n "$pg" ] && ! getent -s files group "${G[$i]}" >/dev/null; then
+      groupadd -g "${G[$i]}" "$pg" >/dev/null 2>&1 || bad_g="$bad_g (private group $pg not recreated)"
+    fi
+    move_named "$l" "$d"
+    sed -i 's/^state=.*/state=done/' "$rec"
+    { site_migrated; echo "$l"; } | site_migrated_set
+    result migrate "$l" "$d" migrated "UID ${U[$i]} and home ${H[$i]} kept; groups: ${gs:-none}${bad_g:+; NOT added to:$bad_g}"
+  done
+  if [ "$again" -eq 1 ]; then sssd_reload; else sss_cache -E >/dev/null 2>&1; fi
+  command sss_override user-export "${MIG_DIR:?}/sss-overrides.export" >/dev/null 2>&1 || warn "could not export the overrides to $MIG_DIR"
+  mig_exit
+}
+
+cmd_unmigrate() {
+  local yes=0 a names=() l rec
+  for a in "$@"; do case "$a" in --yes|-y) yes=1 ;; -*) die "unknown option $a" ;; *) names+=("$a") ;; esac; done
+  [ "${#names[@]}" -gt 0 ] || die "usage: it-domain unmigrate [--yes] LOCAL ..."
+  local todo=()
+  for l in "${names[@]}"; do
+    [[ $l =~ $LOCAL_RE ]] || { result unmigrate "$l" "" failed "not a valid user name"; continue; }
+    rec=$(rec_of "$l")
+    [ -r "$rec" ] || { result unmigrate "$l" "" skipped "no migration record for $l"; continue; }
+    if running "$(field "$rec" uid)"; then result unmigrate "$l" "$(field "$rec" domain)" skipped "UID $(field "$rec" uid) has running processes -- log them out first"; continue; fi
+    todo+=("$l")
+  done
+  [ "${#todo[@]}" -gt 0 ] || { mig_exit; return; }
+  confirm_or_yes "$yes" "Put ${#todo[@]} local account(s) back?"
+
+  local d g
+  for l in "${todo[@]}"; do
+    rec=$(rec_of "$l"); d=$(field "$rec" domain)
+    for g in $(field "$rec" groups | tr ',' ' '); do gpasswd -d "$d" "$g" >/dev/null 2>&1; done
+    command sss_override user-del "$d" >/dev/null 2>&1
+  done
+  sssd_reload     # the UID must be free before useradd will take it
+
+  local pwl shl gecos hash lastchg min max warnd inact exp uid
+  for l in "${todo[@]}"; do
+    rec=$(rec_of "$l"); d=$(field "$rec" domain); uid=$(field "$rec" uid)
+    if [ "$(field "$rec" state)" = "done" ] && ! local_pw "$l" >/dev/null; then
+      pwl=$(field "$rec" passwd); shl=$(field "$rec" shadow)
+      gecos=$(cut -d: -f5 <<<"$pwl")
+      IFS=: read -r _ hash lastchg min max warnd inact exp _ <<<"$shl"
+      if ! useradd -u "$uid" -g "$(field "$rec" gid)" -d "$(field "$rec" home)" -M -N \
+             -s "$(field "$rec" shell)" -c "$gecos" "$l" >/dev/null 2>&1; then
+        result unmigrate "$l" "$d" failed "useradd refused UID $uid -- the override is gone; recreate $l by hand from $rec"
+        continue
+      fi
+      [ -n "$hash" ] && usermod -p "$hash" "$l" >/dev/null 2>&1
+      chage -d "${lastchg:--1}" -m "${min:--1}" -M "${max:--1}" -W "${warnd:--1}" -I "${inact:--1}" -E "${exp:--1}" "$l" >/dev/null 2>&1
+      [ -n "$(field "$rec" groups)" ] && usermod -a -G "$(field "$rec" groups)" "$l" >/dev/null 2>&1
+      move_named "$d" "$l"
+    fi
+    site_migrated | grep -vx "$l" | site_migrated_set
+    mv "$rec" "$rec.undone-$(date +%Y%m%d-%H%M%S)"
+    result unmigrate "$l" "$d" unmigrated "local account back with UID $uid"
+  done
+  command sss_override user-export "${MIG_DIR:?}/sss-overrides.export" >/dev/null 2>&1 || true
+  mig_exit
+}
+
+cmd_migrations() {
+  local r n=0
+  head2 "Accounts migrated to the domain on $(hostname)"
+  for r in "${MIG_DIR:?}"/*.rec; do
+    [ -e "$r" ] || continue
+    printf '  %-22s -> %-34s UID %-6s %s  %s\n' "$(field "$r" local)" "$(field "$r" domain)" \
+      "$(field "$r" uid)" "$(field "$r" date | cut -c1-10)" "$( [ "$(field "$r" state)" = "done" ] || echo '(INCOMPLETE)')"
+    n=$((n+1))
+  done
+  [ "$n" -eq 0 ] && say "  ${DIM}none${R}"
+  say ""
+}
+
 case "${1:-status}" in
   ""|status)   cmd_status ;;
   preflight)   shift; cmd_preflight "${1:-}" ;;
@@ -294,6 +539,9 @@ case "${1:-status}" in
   test)        shift; cmd_test "${1:-}" ;;
   leave)       cmd_leave ;;
   pam-restore) cmd_pam_restore ;;
+  migrate)     shift; cmd_migrate "$@"; exit $? ;;
+  unmigrate)   shift; cmd_unmigrate "$@"; exit $? ;;
+  migrations)  cmd_migrations ;;
   log)         shift; [ -r "$LOG" ] || die "no log at $LOG"; tail -n "${1:-40}" "$LOG" ;;
   -h|--help)   awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0" ;;
   *) die "unknown command: $1  (try --help)" ;;

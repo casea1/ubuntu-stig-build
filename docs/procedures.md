@@ -2930,7 +2930,7 @@ Everything that makes a join fail, before it can:
 | Check | Why |
 |---|---|
 | `realm`, `adcli`, `kinit`, `net` present | the prerequisites the join needs |
-| FQDN | AD wants `host.domain`, not a short name |
+| FQDN | AD wants `host.domain`. Keep the hostname and add `<IP>  host.domain  host` to `/etc/hosts`, full name first; renaming the box changes its name in reports, offloads and the ADM-Toolkit |
 | `_ldap._tcp` / `_kerberos._udp` SRV records | this is what realmd actually discovers — DNS must be the DCs |
 | Clock offset | **Kerberos rejects more than 300 s of skew** |
 | TCP 88, 389, 445, 464, 3268 to a DC | Kerberos, LDAP, SMB, kpasswd, Global Catalog |
@@ -2960,6 +2960,35 @@ The STIG adjudications currently de-scope the SSSD and smart-card rules on the g
 **Joining AD invalidates that justification.** `service_sssd_enabled` becomes genuinely applicable and should be re-selected in the tailoring rather than de-selected. It will pass, because SSSD really will be running — but it has to be a deliberate step, not a surprise at the next assessment.
 
 It also moves the **CAC/PIV POA&M** materially closer: smart-card auth against AD is the standard path.
+
+### Move existing users to their domain accounts (`it-domain migrate`)
+
+A join adds domain logins; it does not touch local accounts. `jdoe@corp.example.mil` is a **different** account from local `jdoe`: another UID, an empty home, none of the local groups. `migrate` makes the domain login *be* the person's existing account on this box.
+
+```bash
+sudo it-domain migrate --dry-run jdoe=jdoe@corp.example.mil asmith=asmith@corp.example.mil   # changes nothing
+sudo it-domain migrate --yes     jdoe=jdoe@corp.example.mil asmith=asmith@corp.example.mil
+sudo it-domain migrations                      # who has been moved on this box
+sudo it-domain unmigrate --yes jdoe            # put the local account back exactly
+```
+
+For each person:
+
+1. **Checks first, changes nothing until all checks pass:** the local account is a person (UID 1000-65533, a login shell); the domain user resolves, fully qualified; no other domain user already holds that UID; **neither account has a running process**. Log people out first, and stop a lingering code-server.
+2. An `sss_override` gives the domain user the **local UID, GID, home and shell**. Every file the person owns is already theirs, so nothing is copied or chown'd.
+3. sssd is restarted **once per batch** and each override is checked.
+4. The domain user is added to the same local groups (`sentry`, `dialout`, `docker`, `sudo`, ...).
+5. The local passwd **entry** is removed. The home, files and private group stay (the group is recreated at the same GID). With both entries present, the local name would win every UID lookup and sudo would refuse the person.
+6. Crontab, linger and the AccountsService entry move to the new name. `local_users_migrated` in `/opt/it/site.yml` stops the pull recreating anyone `local_accounts` manages.
+
+Everything needed to put the account back (passwd and shadow lines, groups) is in `/etc/stig-build/domain-migrations/<user>.rec`, root-only, and the overrides are exported beside it (`sss-overrides.export`). `unmigrate` restores the UID, password hash, password aging and groups. Every step is logged to `/var/log/it-domain.log` and `auth.log` (`journalctl -t it-domain`).
+
+**Not carried over:** the GNOME keyring is locked with the old local password (they are asked for it once), and the my-ide / code-server port ledger is keyed by user name.
+
+**Overrides are per box.** Run `migrate` on every box the person uses; the ADM-Toolkit does that from its user mapping.
+
+**From the ADM-Toolkit**, with no terminal: `--yes` is required, a batch is one SSH session, and each account prints one line:
+`RESULT<TAB>migrate<TAB>local<TAB>domain<TAB>outcome<TAB>detail`, where outcome is `migrated`, `would-migrate`, `already`, `skipped` or `failed`. Exit status is 0 (nothing failed or skipped), 1 (something failed) or 3 (only skips).
 
 ## 4.4a Mount a Windows / SMB file share
 
