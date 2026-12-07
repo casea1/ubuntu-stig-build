@@ -26,7 +26,7 @@
 #                                each person keeps their UID, home and files and
 #                                signs in with the domain account (sss_override)
 #   it-domain unmigrate [--yes] LOCAL ...   put the local account(s) back
-#   it-domain migrations         who has been migrated, and whether SSSD still knows
+#   it-domain migrations [--tsv] who has been migrated, and whether SSSD still knows
 #   it-domain reapply            re-add overrides SSSD lost (a cleared cache, a re-join)
 set -uo pipefail
 
@@ -657,7 +657,26 @@ cmd_unmigrate() {
   mig_exit
 }
 
+# --tsv: one line per record, for the ADM-Toolkit, so nothing reads a .rec file
+# (they hold password hashes). Read-only: nothing is logged or changed.
+#   RESULT <TAB> migrations <TAB> local <TAB> domain <TAB> state <TAB> detail
+# state: done | incomplete | override-missing. No records -> no lines, exit 0.
+migrations_tsv() {
+  local r uid cur st det
+  for r in "${MIG_DIR:?}"/*.rec; do
+    [ -e "$r" ] || continue
+    uid=$(field "$r" uid); cur=$(dom_pw "$(field "$r" domain)" | cut -d: -f3)
+    if [ "$(field "$r" state)" != "done" ]; then st=incomplete; det="interrupted before the local entry was removed; UID $uid"
+    elif [ "$cur" != "$uid" ]; then st=override-missing; det="should be UID $uid, resolves to ${cur:-nothing} -- run: it-domain reapply"
+    else st="done"; det="UID $uid"; fi
+    det="$det; home $(field "$r" home); migrated $(field "$r" date) by $(field "$r" by)"
+    printf 'RESULT\tmigrations\t%s\t%s\t%s\t%s\n' "$(clean "$(field "$r" local)")" "$(clean "$(field "$r" domain)")" "$st" "$(clean "$det")"
+  done
+  return 0
+}
+
 cmd_migrations() {
+  [ "${1:-}" = --tsv ] && { migrations_tsv; return; }
   local r n=0 bad=0 cur
   head2 "Accounts migrated to the domain on $(hostname)  (names: $(name_mode))"
   for r in "${MIG_DIR:?}"/*.rec; do
@@ -684,7 +703,7 @@ case "${1:-status}" in
   pam-restore) cmd_pam_restore ;;
   migrate)     shift; cmd_migrate "$@"; exit $? ;;
   unmigrate)   shift; cmd_unmigrate "$@"; exit $? ;;
-  migrations)  cmd_migrations ;;
+  migrations)  shift; cmd_migrations "${1:-}" ;;
   reapply)     shift; cmd_reapply "$@"; exit $? ;;
   names)       shift; cmd_names "${1:-}" ;;
   log)         shift; [ -r "$LOG" ] || die "no log at $LOG"; tail -n "${1:-40}" "$LOG" ;;

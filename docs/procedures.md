@@ -3011,6 +3011,14 @@ Everything needed to put the account back (passwd and shadow lines, groups) is i
 
 Exit status: `1` if anything failed, else `3` if anything was skipped, else `0`.
 
+**Status for the toolkit:** `sudo it-domain migrations --tsv` prints one `RESULT<TAB>migrations<TAB>local<TAB>domain<TAB>state<TAB>detail` line per record. It is read-only, logs nothing, and exits 0 (an empty set prints nothing). The toolkit never needs to read a `.rec` file, which holds the old password hash.
+
+| state | meaning | action |
+|---|---|---|
+| `done` | migrated, override in place | none |
+| `override-missing` | SSSD lost the override; the person would get a new UID | `it-domain reapply` |
+| `incomplete` | a migration was interrupted before the local entry was removed | `it-domain unmigrate --yes <local>` cleans it up; the local account was never removed |
+
 ## 4.4a Mount a Windows / SMB file share
 
 ```bash
