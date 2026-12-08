@@ -1835,6 +1835,15 @@ cockpit_tls_key: ""
 managed_dirs_enabled: true
 ia_it_group: sudo                 # group allowed into the dirs (Ubuntu admin group)
 ia_it_dir_mode: "2770"            # setgid + rwx for the group, nothing for others
+# Domain (AD) groups that may run the it-* commands, on top of ia_it_group. Each
+# gets traverse on /opt/it and read+run on /opt/it/scripts (POSIX ACLs), which
+# is what the /usr/local/sbin/it-* links need; the commands still self-elevate,
+# so the group ALSO needs a sudo rule of its own. Names as `getent group` shows
+# them, e.g. "linux-admins@corp.example.mil" (or "linux-admins" with short
+# names). A name that does not resolve at pull time is reported, not fatal.
+# Remove a name and the next pull takes its access back. Set per box or site in
+# /opt/it/site.yml.
+ia_it_extra_groups: []
 ia_dir: /opt/ia
 it_dir: /opt/it
 #

@@ -19,6 +19,8 @@
 #   it-domain join [--short-names] DOMAIN   preflight, back up PAM, join, verify
 #                                (--short-names: `user`, not `user@domain`; remembered)
 #   it-domain names [short|full] how domain user names are written on this box
+#                                (re-running with the current value re-applies it,
+#                                with the RDP logon-right mapping)
 #   it-domain test USER          look a domain user up and show what PAM would do
 #   it-domain leave              unjoin, and restore the PAM backup
 #   it-domain pam-restore        put the pre-join PAM stack back (recovery)
@@ -237,9 +239,7 @@ cmd_join() {
     ok "joined $dom"
     logline "joined $dom as $admin"
     # realm writes a fresh sssd.conf, so the name format is applied every join.
-    if [ "$(name_mode)" = short ]; then
-      apply_name_mode short && sssd_reload && ok "domain users use short names (user, not user@$dom)"
-    fi
+    apply_name_mode "$(name_mode)" && sssd_reload && ok "domain user names: $(name_mode); logon-right mapping applied"
     # A re-join starts SSSD's cache empty: put back anyone migrated before.
     [ -n "$(done_recs)" ] && { head2 "Re-applying earlier migrations"; cmd_reapply; }
   else
@@ -372,6 +372,22 @@ result() {   # op local domain outcome detail
 }
 mig_exit() { [ "$N_FAIL" -gt 0 ] && return 1; [ "$N_SKIP" -gt 0 ] && return 3; return 0; }
 
+# Would SSSD let this domain user log in through PAM service $2? This is the
+# account phase only (no password): it sees realm permit / simple_allow_* and
+# the AD GPO logon rights. 0 = allowed, 1 = refused (reason on stdout),
+# 2 = could not tell (no sssctl, or output not understood) -- never a refusal.
+acct_allowed() {
+  local out line
+  command -v sssctl >/dev/null 2>&1 || return 2
+  out=$(sssctl user-checks -a acct -s "$2" "$1" 2>&1) || true
+  line=$(printf '%s\n' "$out" | grep -m1 'pam_acct_mgmt:')
+  case "$line" in
+    *": Success"*) return 0 ;;
+    "") return 2 ;;
+    *) printf '%s' "${line#*pam_acct_mgmt: }"; return 1 ;;
+  esac
+}
+
 local_pw()   { getent -s files passwd "$1"; }
 dom_pw()     { getent -s sss passwd "$1"; }               # the DOMAIN entry, never a same-named local one
 running()    { pgrep -u "$1" >/dev/null 2>&1; }          # by UID
@@ -430,12 +446,20 @@ sssd_set() {   # key value -- in every [domain/...] section
     END { flush() }' "$SSSD_CONF" > "$tmp" && cat "$tmp" > "$SSSD_CONF"
   rm -f -- "${tmp:?}"
 }
-apply_name_mode() {   # short | full
+apply_name_mode() {   # short | full -- plus the RDP logon-right mapping
   if [ "$1" = short ]; then
-    sssd_set use_fully_qualified_names False && sssd_set fallback_homedir /home/%u
+    sssd_set use_fully_qualified_names False && sssd_set fallback_homedir /home/%u || return 1
   else
-    sssd_set use_fully_qualified_names True && sssd_set fallback_homedir /home/%u@%d
+    sssd_set use_fully_qualified_names True && sssd_set fallback_homedir /home/%u@%d || return 1
   fi
+  # sssd's GPO access control knows sshd and cockpit as remote logons, not
+  # xrdp; an unmapped service gets ad_gpo_default_right, so RDP can be refused
+  # while the console works. Map it to "Allow log on through Remote Desktop
+  # Services", which is what an RDP logon is.
+  if [ -e /etc/pam.d/xrdp-sesman ]; then
+    sssd_set ad_gpo_map_remote_interactive +xrdp-sesman || return 1
+  fi
+  return 0
 }
 cmd_names() {
   local want="${1:-}"
@@ -444,7 +468,9 @@ cmd_names() {
     short|full) ;;
     *) die "usage: it-domain names [short|full]" ;;
   esac
-  [ -n "$(done_recs)" ] && die "$(done_recs | wc -l) migrated account(s) depend on the current name format -- unmigrate them first"
+  if [ -n "$(done_recs)" ] && [ "$want" != "$(name_mode)" ]; then
+    die "$(done_recs | wc -l) migrated account(s) depend on the current name format -- unmigrate them first"
+  fi
   install -d -m 0700 "$(dirname "$DOMAIN_CONF")"
   printf 'names=%s\n' "$want" > "$DOMAIN_CONF"
   if [ -n "$(joined_realm)" ]; then
@@ -495,6 +521,18 @@ cmd_migrate() {
     case "$dcanon" in *@*) ;; *[!0-9]*) ;; *)
       result migrate "$l" "$dcanon" failed "an all-digit short name breaks lookups and systemd logins -- use full names (it-domain names full)"; continue ;;
     esac
+    # Removing the local entry of someone the domain will not let in locks
+    # them out of this box entirely. The console first, then RDP if it is here:
+    # xrdp-sesman is not in sssd's default GPO service map, so it can be denied
+    # while console logins work (fix: ad_gpo_map_remote_interactive = +xrdp-sesman).
+    local why svc denied=""
+    for svc in login $( [ -e /etc/pam.d/xrdp-sesman ] && echo xrdp-sesman ); do
+      why=$(acct_allowed "$dcanon" "$svc"); [ $? -eq 1 ] && denied="$denied $svc ($why)"
+    done
+    if [ -n "$denied" ]; then
+      result migrate "$l" "$dcanon" failed "the domain would refuse $dcanon at:$denied -- check realm permit / AD logon rights first; migrating now would lock them out"
+      continue
+    fi
     other=$(getent -s sss passwd "$uid" 2>/dev/null | cut -d: -f1)
     if [ -n "$other" ] && [ "$other" != "$dcanon" ]; then result migrate "$l" "$dcanon" failed "UID $uid already belongs to domain user $other"; continue; fi
     case "$seen" in *" $l "*|*" $dcanon "*) result migrate "$l" "$dcanon" failed "named twice in this batch"; continue ;; esac

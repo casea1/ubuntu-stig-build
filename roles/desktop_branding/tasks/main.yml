@@ -207,7 +207,7 @@
         group: root
         mode: "0644"
 
-    - name: BRANDING | Enumerate human local users (uid 1000-65533 with a /home)
+    - name: BRANDING | Enumerate human local users (uid 1000-65533 with a /home) -- for ~/.face
       ansible.builtin.shell: |
         set -o pipefail
         awk -F: '$3>=1000 && $3<65534 && $6 ~ /^\/home\// {print $1}' /etc/passwd
@@ -216,16 +216,68 @@
       register: _human_users
       changed_when: false
 
-    - name: BRANDING | Point AccountsService at the avatar for each user
-      community.general.ini_file:
-        path: "/var/lib/AccountsService/users/{{ item }}"
-        section: User
-        option: Icon
-        value: "{{ branding_avatar_dest }}"
+    # Domain (sssd) users are not in /etc/passwd, so the picture is set by the
+    # owner of each /home/* folder instead, through accounts-daemon's own
+    # SetIconFile -- no daemon restart. it-avatar.path runs the same helper
+    # when a new home appears, which is a domain user's first login.
+    - name: BRANDING | /usr/local/libexec
+      ansible.builtin.file:
+        path: /usr/local/libexec
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: BRANDING | Account-picture helper
+      ansible.builtin.template:
+        src: it-avatar-sync.j2
+        dest: /usr/local/libexec/it-avatar-sync
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: BRANDING | Run it when a home folder appears (first login)
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item.name }}"
         owner: root
         group: root
         mode: "0644"
-      loop: "{{ _human_users.stdout_lines }}"
+        content: "{{ item.content }}"
+      loop:
+        - name: it-avatar.path
+          content: |
+            # Managed by ansible (desktop_branding) -- do not edit by hand.
+            [Unit]
+            Description=Shared account picture for new home folders
+            [Path]
+            PathChanged=/home
+            [Install]
+            WantedBy=multi-user.target
+        - name: it-avatar.service
+          content: |
+            # Managed by ansible (desktop_branding) -- do not edit by hand.
+            [Unit]
+            Description=Shared account picture for every person with a home
+            After=accounts-daemon.service
+            [Service]
+            Type=oneshot
+            ExecStartPre=/bin/sleep 3
+            ExecStart=/usr/local/libexec/it-avatar-sync
+      loop_control:
+        label: "{{ item.name }}"
+      register: _avatar_units
+
+    - name: BRANDING | Watch /home for new accounts
+      ansible.builtin.systemd:
+        name: it-avatar.path
+        enabled: true
+        state: started
+        daemon_reload: "{{ _avatar_units is changed }}"
+
+    - name: BRANDING | Set the picture for everyone with a home now
+      ansible.builtin.command: /usr/local/libexec/it-avatar-sync
+      register: _avatar_sync
+      changed_when: "'SET' in _avatar_sync.stdout"
 
     - name: BRANDING | Drop ~/.face into each existing user's home (fallback)
       ansible.builtin.copy:

@@ -2979,7 +2979,7 @@ The right-hand side is the domain user as this box names it: `x212345678` with s
 
 For each person:
 
-1. **Checks first, changes nothing until all checks pass:** the local account is a person (UID 1000-65533, a login shell); the domain user resolves (looked up in SSSD only, so a same-named local account cannot answer for it); no other domain user already holds that UID; **neither account has a running process**. Log people out first, and stop a lingering code-server.
+1. **Checks first, changes nothing until all checks pass:** the local account is a person (UID 1000-65533, a login shell); the domain user resolves (looked up in SSSD only, so a same-named local account cannot answer for it); **the domain would let them log in** at the console and, where xrdp is installed, over RDP (`sssctl user-checks`, which sees `realm permit` and AD logon rights; removing the local entry of someone the domain refuses would lock them out); no other domain user already holds that UID; **neither account has a running process**. Log people out first, and stop a lingering code-server.
 2. An `sss_override` gives the domain user the **local UID, GID, home and shell**. Every file the person owns is already theirs, so nothing is copied or chown'd.
 3. sssd is restarted **once per batch** and each override is checked.
 4. The local passwd **entry** is removed. The home and files stay, and the private group is recreated at the same GID. With both entries present, the local name would win every UID lookup and sudo would refuse the person.
@@ -2994,6 +2994,11 @@ Everything needed to put the account back (passwd and shadow lines, groups) is i
 > - `it-domain migrations` (and `status`) flag a missing override.
 >
 > `it-domain leave` warns when migrations exist: after leaving, those people cannot log in, and their local accounts are **not** restored unless you run `unmigrate` first.
+
+**After the join, for domain users generally:**
+- **RDP and AD logon rights.** SSSD enforces AD's GPO logon rights, and its default service map knows `sshd` but not xrdp. An unmapped service falls back to "deny", so RDP can be refused while the console works. `it-domain join` and `it-domain names` add `ad_gpo_map_remote_interactive = +xrdp-sesman`, mapping RDP to "Allow log on through Remote Desktop Services". On a box joined before this change, re-run `sudo it-domain names <current format>`.
+- **Domain admins and the `it-*` commands.** `/opt/it/scripts` belongs to the local `sudo` group, so an AD admin group gets "command not found" from the `it-*` links. List the group in `ia_it_extra_groups` (site.yml or group_vars) and the next pull grants it traverse on `/opt/it` and read+run on the scripts (POSIX ACLs). The group still needs its own sudo rule, because the commands self-elevate.
+- **Account picture.** Domain users get the shared GE picture on first login: `it-avatar.path` watches `/home` and sets it through accounts-daemon, with no restart.
 
 **Not carried over:** the GNOME keyring is locked with the old local password (they are asked for it once), and the my-ide / code-server port ledger is keyed by user name.
 

@@ -1,0 +1,47 @@
+#!/bin/bash
+# Managed by ansible (desktop_branding) -- do not edit by hand.
+#
+# Give every person with a home under /home the shared account picture.
+# People are found by the OWNER of each /home/* folder, not /etc/passwd, so
+# domain (sssd) accounts are included -- their home appears at first login.
+# Set through accounts-daemon's own D-Bus call (SetIconFile), so it takes effect
+# at once with no accounts-daemon restart; restarting it tears GNOME sessions
+# down. Where the daemon is not running, the users file is written instead and
+# read at its next start. Run by the pull and by it-avatar.path.
+set -u
+AVATAR={{ branding_avatar_dest }}
+[ -r "$AVATAR" ] || exit 0
+ASDIR=/var/lib/AccountsService/users
+daemon=0
+busctl --system status org.freedesktop.Accounts >/dev/null 2>&1 && daemon=1
+
+for h in /home/*/; do
+  read -r name uid < <(stat -c '%U %u' "$h" 2>/dev/null) || continue
+  [ "$uid" -ge 1000 ] 2>/dev/null && [ "$uid" -le 65533 ] || continue
+  [ "$name" = UNKNOWN ] && continue          # owner no longer resolves
+  if [ "$daemon" -eq 1 ]; then
+    obj=$(busctl --system call org.freedesktop.Accounts /org/freedesktop/Accounts \
+            org.freedesktop.Accounts FindUserByName s "$name" 2>/dev/null | awk '{print $2}' | tr -d '"')
+    if [ -n "$obj" ]; then
+      cur=$(busctl --system get-property org.freedesktop.Accounts "$obj" \
+              org.freedesktop.Accounts.User IconFile 2>/dev/null | awk '{print $2}' | tr -d '"')
+      # The daemon keeps its own copy, so compare content, not path.
+      [ -n "$cur" ] && cmp -s "$cur" "$AVATAR" && continue
+      busctl --system call org.freedesktop.Accounts "$obj" org.freedesktop.Accounts.User \
+        SetIconFile s "$AVATAR" >/dev/null 2>&1 && { echo "SET $name"; continue; }
+    fi
+  fi
+  f="$ASDIR/$name"
+  grep -qx "Icon=$AVATAR" "$f" 2>/dev/null && continue
+  install -d -m 0700 "$ASDIR"
+  if [ -s "$f" ] && grep -q '^Icon=' "$f"; then
+    sed -i "s|^Icon=.*|Icon=$AVATAR|" "$f"
+  elif [ -s "$f" ] && grep -q '^\[User\]' "$f"; then
+    sed -i "/^\[User\]/a Icon=$AVATAR" "$f"
+  else
+    printf '[User]\nIcon=%s\n' "$AVATAR" >> "$f"
+  fi
+  chmod 0644 "$f"
+  echo "SET $name (file)"
+done
+exit 0

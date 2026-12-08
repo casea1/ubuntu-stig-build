@@ -103,6 +103,57 @@
   loop_control:
     label: "{{ item.file }}"
 
+- name: "IT-SCRIPTS | Was ia_it_extra_groups ever applied here?"
+  ansible.builtin.stat:
+    path: /etc/stig-build/it-extra-groups
+  register: _it_extra_groups_state
+
+# Domain admin groups (ia_it_extra_groups) get the same reach into the scripts
+# as the local sudo group: traverse /opt/it (x only -- they cannot list it), and
+# read+run /opt/it/scripts, with a default ACL so new files are covered. Without
+# it the /usr/local/sbin/it-* links point at a folder they cannot traverse and
+# the shell says "command not found". The scripts still self-elevate, so this
+# grants nothing their own sudo rule does not. Groups dropped from the list are
+# taken back out (the last list applied is kept in /etc/stig-build).
+- name: "IT-SCRIPTS | Domain admin groups can run the it-* commands (ia_it_extra_groups)"
+  ansible.builtin.shell: |
+    set -u
+    STATE=/etc/stig-build/it-extra-groups
+    IT={{ it_dir | default('/opt/it') }}; SCR={{ it_scripts_dir }}
+    before=$(getfacl -Rp "$IT" "$SCR" 2>/dev/null | md5sum)
+    want=$(printf '%s\n' "$WANT" | grep -v '^$')
+    while IFS= read -r g; do
+      [ -n "$g" ] || continue
+      printf '%s\n' "$want" | grep -qxF -- "$g" && continue
+      setfacl -x "g:$g" "$IT" 2>/dev/null
+      setfacl -R -x "g:$g" "$SCR" 2>/dev/null
+      setfacl -d -x "g:$g" "$SCR" 2>/dev/null
+    done < <(cat "$STATE" 2>/dev/null)
+    while IFS= read -r g; do
+      [ -n "$g" ] || continue
+      if ! getent group "$g" >/dev/null; then echo "MISSING $g"; continue; fi
+      setfacl -m "g:$g:x" "$IT" && setfacl -R -m "g:$g:rX" "$SCR" && setfacl -d -m "g:$g:rX" "$SCR" \
+        || echo "FAILED $g"
+    done <<< "$want"
+    install -d -m 0700 /etc/stig-build
+    printf '%s\n' "$want" > "$STATE"; chmod 0600 "$STATE"
+    after=$(getfacl -Rp "$IT" "$SCR" 2>/dev/null | md5sum)
+    [ "$before" = "$after" ] || echo CHANGED
+  args:
+    executable: /bin/bash
+  environment:
+    WANT: "{{ ia_it_extra_groups | default([]) | join('\n') }}"
+  register: _it_extra_groups
+  changed_when: "'CHANGED' in _it_extra_groups.stdout"
+  when: (ia_it_extra_groups | default([]) | length > 0) or (_it_extra_groups_state.stat.exists | default(false))
+
+- name: "IT-SCRIPTS | A domain admin group did not resolve (domain unreachable, or a typo)"
+  ansible.builtin.debug:
+    msg: "{{ _it_extra_groups.stdout_lines | select('match', '^(MISSING|FAILED) ') | list }}"
+  when:
+    - _it_extra_groups.stdout is defined
+    - _it_extra_groups.stdout is search('MISSING|FAILED')
+
 # Public scripts: a real file in /usr/local/sbin, world-readable so a non-admin
 # who has been granted sudo on it can actually reach it. See it_scripts_public.
 - name: "IT-SCRIPTS | Install the scripts a non-admin group may run"
