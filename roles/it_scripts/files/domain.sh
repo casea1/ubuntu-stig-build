@@ -400,6 +400,10 @@ name_mode()  { field "$DOMAIN_CONF" names 2>/dev/null | grep -x short || echo fu
 # sss_override wants an unambiguous name; user@realm is accepted in either name mode.
 ov_name()    { case "$1" in *@*) printf '%s' "$1" ;; *) printf '%s@%s' "$1" "$(joined_realm | tr '[:upper:]' '[:lower:]')" ;; esac; }
 
+# The name the override was made under. Records from the first version of
+# migrate (fff2822) have no ovname= line; derive it the same way migrate did.
+rec_ov() { local o; o=$(field "$1" ovname); [ -n "$o" ] || o=$(ov_name "$(field "$1" domain)"); printf '%s' "$o"; }
+
 # Per-user state that is keyed by NAME, moved from one name to the other.
 move_named() {   # from to
   local d
@@ -620,8 +624,8 @@ cmd_reapply() {
     cur=$(dom_pw "$d" | cut -d: -f3)
     if [ "$cur" = "$uid" ]; then [ "$from_sssd" -eq 1 ] || result reapply "$l" "$d" ok "UID $uid in place"; continue; fi
     if [ -z "$cur" ]; then result reapply "$l" "$d" failed "domain user does not resolve -- is the domain reachable?"; continue; fi
-    command sss_override user-del "$(field "$r" ovname)" >/dev/null 2>&1
-    if command sss_override user-add "$(field "$r" ovname)" -u "$uid" -g "$(field "$r" gid)" -h "$(field "$r" home)" -s "$(field "$r" shell)" >/dev/null 2>&1; then
+    command sss_override user-del "$(rec_ov "$r")" >/dev/null 2>&1
+    if command sss_override user-add "$(rec_ov "$r")" -u "$uid" -g "$(field "$r" gid)" -h "$(field "$r" home)" -s "$(field "$r" shell)" >/dev/null 2>&1; then
       todo+=("$r")
     else
       result reapply "$l" "$d" failed "sss_override refused (resolves to UID $cur, should be $uid)"
@@ -666,20 +670,25 @@ cmd_unmigrate() {
   for l in "${todo[@]}"; do
     rec=$(rec_of "$l"); d=$(field "$rec" domain)
     for g in $(field "$rec" groups | tr ',' ' '); do gpasswd -d "$d" "$g" >/dev/null 2>&1; done
-    command sss_override user-del "$(field "$rec" ovname)" >/dev/null 2>&1
+    command sss_override user-del "$(rec_ov "$rec")" >/dev/null 2>&1
   done
   sssd_reload     # the UID must be free before useradd will take it
 
-  local pwl shl gecos hash lastchg min max warnd inact exp uid
+  local pwl shl gecos hash lastchg min max warnd inact exp uid holder err
   for l in "${todo[@]}"; do
     rec=$(rec_of "$l"); d=$(field "$rec" domain); uid=$(field "$rec" uid)
     if [ "$(field "$rec" state)" = "done" ] && ! local_pw "$l" >/dev/null; then
       pwl=$(field "$rec" passwd); shl=$(field "$rec" shadow)
       gecos=$(cut -d: -f5 <<<"$pwl")
       IFS=: read -r _ hash lastchg min max warnd inact exp _ <<<"$shl"
-      if ! useradd -u "$uid" -g "$(field "$rec" gid)" -d "$(field "$rec" home)" -M -N \
-             -s "$(field "$rec" shell)" -c "$gecos" "$l" >/dev/null 2>&1; then
-        result unmigrate "$l" "$d" failed "useradd refused UID $uid -- the override is gone; recreate $l by hand from $rec"
+      holder=$(getent passwd "$uid" | cut -d: -f1)
+      if [ -n "$holder" ]; then
+        result unmigrate "$l" "$d" failed "UID $uid is still held by $holder -- the override was not removed. Run: sss_override user-del $(rec_ov "$rec"); systemctl restart sssd; then unmigrate again. Nothing else was changed"
+        continue
+      fi
+      if ! err=$(useradd -u "$uid" -g "$(field "$rec" gid)" -d "$(field "$rec" home)" -M -N \
+             -s "$(field "$rec" shell)" -c "$gecos" "$l" 2>&1); then
+        result unmigrate "$l" "$d" failed "useradd refused: ${err:-no reason given}. The override is removed; the record is kept in $rec"
         continue
       fi
       [ -n "$hash" ] && usermod -p "$hash" "$l" >/dev/null 2>&1
